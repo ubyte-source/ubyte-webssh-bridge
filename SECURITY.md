@@ -207,10 +207,10 @@ take within 90 s ends the session.
 
 The Makefile runs each tool at its pinned version through `go run`:
 
-- `make lint`: golangci-lint v2.15.0, built with Go 1.27.4, with gosec among its linters;
-- `make vuln`: govulncheck v1.9.0, on the module and the toolchain;
-- `make deadcode`: deadcode v0.52.0, with and without the tests;
-- `make nilaway`: nilaway v0.0.0-20261112030514-ccd005690d1e, over the module.
+- `make lint`: golangci-lint v2.16.0, built with Go 1.27.5, with gosec among its linters;
+- `make vuln`: govulncheck v1.11.0, on the module and the toolchain;
+- `make deadcode`: deadcode v0.54.0, with and without the tests;
+- `make nilaway`: nilaway v0.0.0-20261221013447-adfa1f863cc3, over the module.
 
 CodeQL analyses the Go code and the JavaScript of the page, the vendored xterm files excepted, on
 every push to `main`, every pull request and every month. `make ci` runs lint, vuln and deadcode

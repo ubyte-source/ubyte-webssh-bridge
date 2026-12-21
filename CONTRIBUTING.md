@@ -2,18 +2,18 @@
 
 ## Prerequisites
 
-- Go 1.27.4: the `go` line of `go.mod`, which the workflows read; the build stage of `Dockerfile`
+- Go 1.27.5: the `go` line of `go.mod`, which the workflows read; the build stage of `Dockerfile`
   pins the same release by digest.
 - Node 22 or later and npm, for the tests of the page and for `make vendor`; building and testing
   the Go code needs neither.
 - make, jq for `make testtime`, and Docker for the image.
 
-The Makefile runs every Go tool at a pinned version through `go run`: golangci-lint v2.15.0,
-govulncheck v1.9.0, deadcode v0.52.0 and nilaway v0.0.0-20261112030514-ccd005690d1e. Nothing needs a
+The Makefile runs every Go tool at a pinned version through `go run`: golangci-lint v2.16.0,
+govulncheck v1.11.0, deadcode v0.54.0 and nilaway v0.0.0-20261221013447-adfa1f863cc3. Nothing needs a
 global install; `GOLANGCI_LINT=<path>`, `GOVULNCHECK=<path>`, `DEADCODE=<path>` and `NILAWAY=<path>`
 point the targets at local binaries of the same versions, and `NODE=<path>` and `NPM=<path>` at
-another Node. golangci-lint builds and runs with Go 1.27.4 (`GOTOOLCHAIN=go1.27.4`). The tests of
-the page run in CI on Node 24.22.3, set up by `actions/setup-node` v7.1.0. `make lint` is the one
+another Node. golangci-lint builds and runs with Go 1.27.5 (`GOTOOLCHAIN=go1.27.5`). The tests of
+the page run in CI on Node 24.24.0, set up by `actions/setup-node` v7.2.0. `make lint` is the one
 way to run the linters, and `make fmt` runs the formatters `make lint` checks. Every target builds
 at Go's default amd64 level, the level of the image.
 
@@ -37,7 +37,7 @@ make ci
 and `test-js`; `make final` runs the delivery gates on an idle machine. The workflows run on every
 push to `main` and every pull request: `lint.yml` runs `lint` and `deadcode`; `test.yml` runs
 `modcheck`, `vet`, `test` and `bench-smoke` in one job, `cover` in a second, and `test-js` and
-`vendor-check` on Node 24.22.3 in a third; `security.yml` runs `vuln` and CodeQL on Go and
+`vendor-check` on Node 24.24.0 in a third; `security.yml` runs `vuln` and CodeQL on Go and
 JavaScript, and every month too. `fuzz.yml` runs each fuzz target of `make fuzz-list` for 10 minutes
 every month, or for the time a manual run sets. On a release tag, `docker.yml` runs the three
 workflows and pushes `ubyte/ubyte-webssh-bridge` only after they pass, with an SBOM and provenance,
@@ -49,11 +49,11 @@ pushing it.
 | `build` | `ubyte-webssh-bridge` for linux/amd64, `CGO_ENABLED=0` and `-trimpath`, stamped with `VERSION` |
 | `modcheck` | `go mod download`, `go mod verify`, and a failure when `go.mod` or `go.sum` is not tidy |
 | `vet` | `go vet` on linux/amd64 |
-| `lint` | golangci-lint v2.15.0 with `.golangci.yml`; gosec runs inside it |
+| `lint` | golangci-lint v2.16.0 with `.golangci.yml`; gosec runs inside it |
 | `fmt` | the formatters of `.golangci.yml` over the module |
 | `fmtcheck` | a failure when `gofmt -s` would change a file |
-| `vuln` | govulncheck v1.9.0 on the module and the toolchain |
-| `deadcode` | deadcode v0.52.0 with and without `-test`; any output fails |
+| `vuln` | govulncheck v1.11.0 on the module and the toolchain |
+| `deadcode` | deadcode v0.54.0 with and without `-test`; any output fails |
 | `nilaway` | nilaway over the module |
 | `test` | the tests with `-shuffle=on`, without the race detector |
 | `race` | the tests with `-race`, `-shuffle=on` and `CGO_ENABLED=1`, writing `coverage.out` |

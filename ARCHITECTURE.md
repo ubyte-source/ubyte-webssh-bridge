@@ -6,7 +6,7 @@ in front of it picks and writes into the path. [README.md](README.md) states its
 routes, the messages and the close codes, the records, the configuration and the image;
 [SECURITY.md](SECURITY.md) states the threat model and the limits. This file describes the packages,
 the start, the flow of a session, the agent, the goroutines, the limits, the stop and the choices
-behind them. The toolchain is Go 1.27.4, pinned by the `go` line of `go.mod` and by the build stage
+behind them. The toolchain is Go 1.27.5, pinned by the `go` line of `go.mod` and by the build stage
 of `Dockerfile`; the workflows read `go.mod`.
 
 ## Packages

@@ -1,9 +1,9 @@
 GO            ?= go
 VERSION       ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-GOLANGCI_LINT ?= GOTOOLCHAIN=go1.27.4 $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-GOVULNCHECK   ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.9.0
-DEADCODE      ?= $(GO) run golang.org/x/tools/cmd/deadcode@v0.52.0
-NILAWAY       ?= $(GO) run go.uber.org/nilaway/cmd/nilaway@v0.0.0-20261112030514-ccd005690d1e
+GOLANGCI_LINT ?= GOTOOLCHAIN=go1.27.5 $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+GOVULNCHECK   ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.11.0
+DEADCODE      ?= $(GO) run golang.org/x/tools/cmd/deadcode@v0.54.0
+NILAWAY       ?= $(GO) run go.uber.org/nilaway/cmd/nilaway@v0.0.0-20261221013447-adfa1f863cc3
 NODE          ?= node
 NPM           ?= npm
 IMAGE         ?= ubyte-webssh-bridge

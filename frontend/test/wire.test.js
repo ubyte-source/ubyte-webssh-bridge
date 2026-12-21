@@ -7,7 +7,7 @@ const keys = await fixtures.keys('ED25519', 'ECDSA P-256', 'ECDSA P-384', 'ECDSA
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
 const unhex = (text) => new Uint8Array(Buffer.from(text, 'hex'));
 
-// ssh.Marshal(struct{S string; I *big.Int}{"ssh-rsa", v}) of x/crypto v0.59.0, by v in hexadecimal.
+// ssh.Marshal(struct{S string; I *big.Int}{"ssh-rsa", v}) of x/crypto v0.62.0, by v in hexadecimal.
 const marshalled = [
   ['0', '000000077373682d72736100000000'],
   ['7f', '000000077373682d727361000000017f'],
