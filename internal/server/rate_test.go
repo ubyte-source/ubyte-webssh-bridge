@@ -173,7 +173,7 @@ func TestLimiterSweepRetiresTheFullCells(t *testing.T) {
 	l := newLimiter(testRate())
 	full, busy := keyOf("203.0.113.7"), keyOf("203.0.113.8")
 	for range 2 {
-		if !l.reserve() {
+		if !reserve(&l.count, maxClients) {
 			t.Fatal("reserve() = false, want room")
 		}
 	}
@@ -193,7 +193,7 @@ func TestLimiterSweepRetiresTheFullCells(t *testing.T) {
 func TestLimiterRetireOnAStaleLoad(t *testing.T) {
 	l := newLimiter(testRate())
 	k := keyOf("203.0.113.7")
-	if !l.reserve() {
+	if !reserve(&l.count, maxClients) {
 		t.Fatal("reserve() = false, want room")
 	}
 	c := l.store(k, 5)
@@ -215,7 +215,7 @@ func TestLimiterStoreKeepsAKnownCell(t *testing.T) {
 	l := newLimiter(testRate())
 	k := keyOf("203.0.113.7")
 	for range 2 {
-		if !l.reserve() {
+		if !reserve(&l.count, maxClients) {
 			t.Fatal("reserve() = false, want room")
 		}
 	}
