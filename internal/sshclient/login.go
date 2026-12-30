@@ -70,6 +70,17 @@ func (p *prompter) methods(ctx context.Context, key ssh.PublicKey) []ssh.AuthMet
 		ssh.RetryableAuthMethod(ssh.PasswordCallback(p.password(ctx)), loginTries))
 }
 
+// attempted runs after each attempt that leaves the login open: method becomes the last
+// one the device took as a part of the login, else none. It returns no method, so that
+// x/crypto goes on with the next of methods.
+func (p *prompter) attempted(c *ssh.ClientAuthContext) (ssh.AuthMethod, error) {
+	p.method = methodNone
+	if taken := c.PartialSuccessMethods; len(taken) > 0 {
+		p.method = taken[len(taken)-1]
+	}
+	return ssh.AuthMethod(nil), nil
+}
+
 // challenge returns the keyboard-interactive callback: a round without prompts
 // reaches the page as a banner, the first lone prompt without echo takes the typed
 // password, and every other round goes to the page.

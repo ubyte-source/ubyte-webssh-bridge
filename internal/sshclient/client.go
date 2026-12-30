@@ -175,7 +175,7 @@ func logIn(ctx context.Context, conn net.Conn, timeout time.Duration, target str
 	all := algorithms()
 	cfg := &ssh.ClientConfig{
 		KeyExchanges: all.KeyExchanges, Ciphers: all.Ciphers, MACs: all.MACs,
-		User: login.User, Auth: p.methods(lctx, key), HostKeyCallback: keys.check,
+		User: login.User, Auth: p.methods(lctx, key), AuthCallback: p.attempted, HostKeyCallback: keys.check,
 		BannerCallback: p.banner(lctx), HostKeyAlgorithms: all.HostKeys,
 	}
 	c, chans, reqs, err := ssh.NewClientConn(watched, target, cfg)
@@ -234,7 +234,7 @@ func hostOf(target string) string {
 }
 
 // Method returns the method that authenticated: publickey, keyboard-interactive or
-// password.
+// password, or none when the device asked for no credential.
 func (c *Client) Method() string {
 	return c.method
 }
