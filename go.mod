@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/coder/websocket v1.8.17
-	github.com/ubyte-source/go-authware/v2 v2.4.1
+	github.com/ubyte-source/go-authware/v2 v2.4.2
 	github.com/ubyte-source/go-jsonfast v0.4.1
 	go.uber.org/goleak v1.3.0
 	golang.org/x/crypto v0.62.0

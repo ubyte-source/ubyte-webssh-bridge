@@ -63,7 +63,7 @@ mkdir -p tls && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -n
   -keyout tls/certificate.key -out tls/certificate.crt
 sudo chown 65532:65532 tls/certificate.crt tls/certificate.key
 docker run -d -p 8443:8443 -v "$PWD/tls:/data:ro" -e UWSB_SSH_TARGET=192.0.2.10:22 \
-  ubyte/ubyte-webssh-bridge:2.0.2
+  ubyte/ubyte-webssh-bridge:2.0.3
 ```
 
 The image runs as uid 65532, which must be able to read both files. Open
@@ -75,7 +75,7 @@ run it with `--network host` and `UWSB_SSH_TARGET=127.0.0.1:22`.
 ### Single binary
 
 ```bash
-go install github.com/ubyte-source/ubyte-webssh-bridge/cmd/ubyte-webssh-bridge@2.0.2
+go install github.com/ubyte-source/ubyte-webssh-bridge/cmd/ubyte-webssh-bridge@2.0.3
 ubyte-webssh-bridge -ssh-target 127.0.0.1:22 \
   -server-cert /etc/ssl/bridge.example.test.crt -server-key /etc/ssl/bridge.example.test.key
 ```
@@ -471,7 +471,7 @@ ubyte-webssh-bridge/
 | Module | Version |
 |--------|---------|
 | `github.com/coder/websocket` | v1.8.17 |
-| `github.com/ubyte-source/go-authware/v2` | v2.4.1 |
+| `github.com/ubyte-source/go-authware/v2` | v2.4.2 |
 | `github.com/ubyte-source/go-jsonfast` | v0.4.1 |
 | `go.uber.org/goleak` | v1.3.0 |
 | `golang.org/x/crypto` | v0.62.0 |
