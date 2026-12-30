@@ -40,8 +40,13 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
-// allocRuns is how many runs an allocation count averages.
-const allocRuns = 100
+// allocRuns is how many runs an allocation count averages, and allocTrials how many
+// counts a test takes: on a busy machine the device reads its input in more pieces,
+// which only adds to them.
+const (
+	allocRuns   = 100
+	allocTrials = 5
+)
 
 // raceEnabled reports whether the race detector is on, which allocates on its own.
 func raceEnabled() bool {
@@ -52,15 +57,19 @@ func raceEnabled() bool {
 	return slices.Contains(info.Settings, debug.BuildSetting{Key: "-race", Value: strconv.FormatBool(true)})
 }
 
-// assertAllocs fails t unless f allocates want times per run; under the race detector
-// it only runs f.
+// assertAllocs fails t unless f allocates want times per run in the least of its
+// counts; under the race detector it only runs f.
 func assertAllocs(t *testing.T, want float64, f func()) {
 	t.Helper()
 	if raceEnabled() {
 		f()
 		return
 	}
-	if got := testing.AllocsPerRun(allocRuns, f); got != want {
+	got := testing.AllocsPerRun(allocRuns, f)
+	for range allocTrials - 1 {
+		got = min(got, testing.AllocsPerRun(allocRuns, f))
+	}
+	if got != want {
 		t.Errorf("allocs per run = %.0f, want %.0f", got, want)
 	}
 }
