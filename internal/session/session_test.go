@@ -146,9 +146,40 @@ func TestRunPublicKey(t *testing.T) {
 		}
 		r.closed(t)
 		authenticated := r.logs.record(t, "session authenticated")
-		if authenticated["method"] != "publickey" || authenticated["key_sha256"] != fingerprint(blob) {
+		want := ssh.FingerprintSHA256(&agent.Key{Blob: blob})
+		if authenticated["method"] != "publickey" || authenticated["key_sha256"] != want {
 			t.Errorf("session authenticated = %v", authenticated)
 		}
+	}
+}
+
+// TestRunPublicKeyPadded logs in with an RSA key sent with a redundant zero byte before
+// its modulus: the record holds the fingerprint of the key without that byte.
+func TestRunPublicKeyPadded(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyring, blob := newAgent(t, key)
+	var wire struct {
+		Type string
+		E, N []byte
+	}
+	if err := ssh.Unmarshal(blob, &wire); err != nil {
+		t.Fatal(err)
+	}
+	wire.N = append([]byte{0}, wire.N...)
+	d := newDevice(t, func(d *device, ch ssh.Channel) { d.exit(ch, 0) })
+	d.config.PasswordCallback = nil
+	d.config.PublicKeyCallback = func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+		return &ssh.Permissions{}, nil
+	}
+	r := start(t.Context(), t, testConfig(), d.listen(t))
+	r.loginWithKey(t, connectFrame(`,"key":"`+base64Std(ssh.Marshal(wire))+`"`), keyring)
+	r.closed(t)
+	want := ssh.FingerprintSHA256(&agent.Key{Blob: blob})
+	if got := r.logs.record(t, "session authenticated")["key_sha256"]; got != want {
+		t.Errorf("key_sha256 = %v, want %s", got, want)
 	}
 }
 

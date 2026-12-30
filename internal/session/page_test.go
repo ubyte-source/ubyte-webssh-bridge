@@ -2,8 +2,6 @@ package session
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -12,14 +10,6 @@ import (
 
 	"github.com/ubyte-source/ubyte-webssh-bridge/internal/protocol"
 )
-
-func TestFingerprint(t *testing.T) {
-	blob := []byte("ssh-ed25519 blob of user01")
-	sum := sha256.Sum256(blob)
-	if got, want := fingerprint(blob), "SHA256:"+base64.RawStdEncoding.EncodeToString(sum[:]); got != want {
-		t.Errorf("fingerprint = %q, want %q", got, want)
-	}
-}
 
 func TestSessionBanner(t *testing.T) {
 	d := newDevice(t, func(d *device, ch ssh.Channel) { d.exit(ch, 0) })

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 
 	"github.com/ubyte-source/go-authware/v2/secret"
 
@@ -469,6 +470,33 @@ func TestLogInCanceledContext(t *testing.T) {
 		}
 		d.stop()
 	})
+}
+
+// TestClientKeySHA256 logs in with the page's key, then by password to a device that
+// refuses the key: only the first login gives the key's fingerprint.
+func TestClientKeySHA256(t *testing.T) {
+	key := newKey(t, "ed25519")
+	blob := publicBlob(t, key)
+	cases := []struct {
+		accepted []byte
+		want     string
+	}{
+		{blob, ssh.FingerprintSHA256(&agent.Key{Blob: blob})},
+		{nil, ""},
+	}
+	for _, c := range cases {
+		d := newDevice(t)
+		d.acceptKey(c.accepted)
+		login := passwordLogin()
+		login.Key = blob
+		client, err := logInPipe(t, d, login, newTestPage(t, key))
+		if err != nil {
+			t.Fatalf("logIn: %v", err)
+		}
+		if got := client.KeySHA256(); got != c.want {
+			t.Errorf("KeySHA256() after a login by %s = %q, want %q", client.Method(), got, c.want)
+		}
+	}
 }
 
 func TestClientOpenRefused(t *testing.T) {

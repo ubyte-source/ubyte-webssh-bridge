@@ -98,6 +98,7 @@ type Client struct {
 	client   *ssh.Client
 	conn     *watchedConn
 	keys     *hostKeys
+	pageKey  ssh.PublicKey
 	method   string
 }
 
@@ -184,7 +185,7 @@ func logIn(ctx context.Context, conn net.Conn, timeout time.Duration, target str
 		return nil, fmt.Errorf("login %s: %w: %w", target, cause(ctx, lctx, keys, ErrAuthFailed), err)
 	}
 	return &Client{deadline: deadline, client: ssh.NewClient(c, chans, reqs), conn: watched, keys: keys,
-		method: p.method}, nil
+		pageKey: key, method: p.method}, nil
 }
 
 // closeGuard closes a connection once a context ends, until done.
@@ -237,6 +238,15 @@ func hostOf(target string) string {
 // password, or none when the device asked for no credential.
 func (c *Client) Method() string {
 	return c.method
+}
+
+// KeySHA256 returns the SHA256 fingerprint of the page's key when Method is publickey,
+// else "".
+func (c *Client) KeySHA256() string {
+	if c.method != methodPublicKey {
+		return ""
+	}
+	return ssh.FingerprintSHA256(c.pageKey)
 }
 
 // Open opens a session with a PTY of size, whose output goes to out, and starts its

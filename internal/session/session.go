@@ -77,7 +77,6 @@ type session struct {
 	messages chan protocol.Message
 	buf      []byte
 	connect  protocol.Connect
-	key      []byte
 	id       string
 	target   string
 	peer     string
@@ -159,7 +158,7 @@ func (s *session) serve(ctx context.Context, wg *sync.WaitGroup) error {
 	case <-ctx.Done():
 		return nil
 	}
-	s.user, s.key = s.connect.Login.User, s.connect.Login.Key
+	s.user = s.connect.Login.User
 	client, err := sshclient.Dial(ctx, &s.cfg.SSH, s.target, s.connect.Login, s)
 	s.connect = protocol.Connect{}
 	if err != nil {
@@ -186,7 +185,7 @@ func (s *session) serve(ctx context.Context, wg *sync.WaitGroup) error {
 func (s *session) authenticated(ctx context.Context) {
 	attrs := s.attrs(slog.String("target", s.target), slog.String("user", s.user),
 		slog.String("method", s.client.Method()))
-	if key := s.loginKey(); key != "" {
+	if key := s.client.KeySHA256(); key != "" {
 		attrs = append(attrs, slog.String("key_sha256", key))
 	}
 	s.log.LogAttrs(ctx, slog.LevelInfo, "session authenticated", append(attrs, s.hostKeyAttrs()...)...)

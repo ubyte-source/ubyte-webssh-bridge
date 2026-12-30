@@ -2,8 +2,6 @@ package session
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"fmt"
 	"log/slog"
 
@@ -82,14 +80,6 @@ func (s *session) violation() error {
 	return errViolation
 }
 
-// loginKey returns the fingerprint of the page's key when it logged in, else "".
-func (s *session) loginKey() string {
-	if s.client.Method() != "publickey" {
-		return ""
-	}
-	return fingerprint(s.key)
-}
-
 // hostKeyAttrs returns the attributes of the device's host key, none before the first
 // key exchange completed.
 func (s *session) hostKeyAttrs() []slog.Attr {
@@ -99,11 +89,4 @@ func (s *session) hostKeyAttrs() []slog.Attr {
 		return nil
 	}
 	return []slog.Attr{slog.String("host_key_type", s.keyType), slog.String("host_key_sha256", s.keySHA)}
-}
-
-// fingerprint returns the SHA256 fingerprint of an SSH public-key blob as ssh-keygen
-// prints it.
-func fingerprint(blob []byte) string {
-	sum := sha256.Sum256(blob)
-	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
