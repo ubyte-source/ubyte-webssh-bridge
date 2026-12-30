@@ -90,27 +90,14 @@ func (l *limiter) store(key netip.Prefix, now int64) *cell {
 
 // room reserves the count of one new key, sweeping the full cells once at the bound.
 func (l *limiter) room(now int64) bool {
-	if l.reserve() {
+	if reserve(&l.count, maxClients) {
 		return true
 	}
 	if l.sweeping.CompareAndSwap(false, true) {
 		l.sweep(now)
 		l.sweeping.Store(false)
 	}
-	return l.reserve()
-}
-
-// reserve takes one key of the count while it is under maxClients.
-func (l *limiter) reserve() bool {
-	for {
-		n := l.count.Load()
-		if n >= maxClients {
-			return false
-		}
-		if l.count.CompareAndSwap(n, n+1) {
-			return true
-		}
-	}
+	return reserve(&l.count, maxClients)
 }
 
 // sweep retires every cell that is full at now: one that no recent session drained.

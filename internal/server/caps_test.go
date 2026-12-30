@@ -3,6 +3,7 @@ package server
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ubyte-source/ubyte-webssh-bridge/internal/config"
@@ -150,4 +151,23 @@ func TestCapsAdmitUnderConcurrentCallers(t *testing.T) {
 			return true
 		})
 	}
+}
+
+// TestReserveRetriesALostRace fills a count from callers that race for its places: a
+// lost race takes another place, and none is refused under the limit.
+func TestReserveRetriesALostRace(t *testing.T) {
+	const callers, places = 8, 20_000
+	var n atomic.Int64
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Go(func() {
+			for range places {
+				if !reserve(&n, callers*places) {
+					t.Errorf("reservation refused at %d of %d, want it granted", n.Load(), callers*places)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

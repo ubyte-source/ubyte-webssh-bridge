@@ -32,7 +32,7 @@ func newCaps(c *config.ConnConfig, pinned bool) *caps {
 
 // admit reserves a session to target and reports whether a cap left room for it.
 func (c *caps) admit(target string) bool {
-	if !c.reserve() {
+	if !reserve(&c.total, c.maxTotal) {
 		return false
 	}
 	if c.pinned {
@@ -45,19 +45,6 @@ func (c *caps) admit(target string) bool {
 				c.total.Add(-1)
 			}
 			return granted
-		}
-	}
-}
-
-// reserve takes one session of the process while it is under its cap.
-func (c *caps) reserve() bool {
-	for {
-		n := c.total.Load()
-		if n >= c.maxTotal {
-			return false
-		}
-		if c.total.CompareAndSwap(n, n+1) {
-			return true
 		}
 	}
 }
@@ -96,4 +83,17 @@ func (c *caps) release(target string) {
 		}
 	}
 	c.total.Add(-1)
+}
+
+// reserve adds one to n while it is under limit and reports whether it did.
+func reserve(n *atomic.Int64, limit int64) bool {
+	for {
+		held := n.Load()
+		if held >= limit {
+			return false
+		}
+		if n.CompareAndSwap(held, held+1) {
+			return true
+		}
+	}
 }
