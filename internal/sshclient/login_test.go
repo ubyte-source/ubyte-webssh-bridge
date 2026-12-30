@@ -174,6 +174,33 @@ func TestPrompterChallengeThreeRounds(t *testing.T) {
 	}
 }
 
+// TestPrompterChallengeAsksThePage logs in to a device that takes one try, by a round
+// that the page must answer, not the typed password.
+func TestPrompterChallengeAsksThePage(t *testing.T) {
+	two := round{questions: []string{"Password: ", "Code: "}, echos: []bool{false, false},
+		want: []string{testPassword, "123456"}}
+	for _, c := range []struct {
+		name  string
+		login *protocol.Login
+		round round
+	}{
+		{"a prompt with echo", passwordLogin(), prompt("Code: ", true, "123456")},
+		{"two prompts", passwordLogin(), two},
+		{"no typed password", &protocol.Login{User: testUser}, prompt("Password: ", false, testPassword)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := newDevice(t)
+			d.config.MaxAuthTries = 1
+			d.interactive(c.round)
+			page := newTestPage(t, nil, c.round.want)
+			checkMethod(t, d, c.login, page, methodKeyboard)
+			if len(page.challenges) != 1 {
+				t.Errorf("the page saw %d challenges, want 1", len(page.challenges))
+			}
+		})
+	}
+}
+
 func TestPrompterChallengeWithoutPrompts(t *testing.T) {
 	cases := []struct {
 		name, instruction string
@@ -300,11 +327,14 @@ func TestPrompterPasswordThreeTries(t *testing.T) {
 }
 
 func TestPrompterAskAnswerCount(t *testing.T) {
-	d := newDevice(t)
-	page := newTestPage(t, nil, []string{testPassword, testPassword})
-	_, err := logInPipe(t, d, &protocol.Login{User: testUser}, page)
-	if !errors.Is(err, ErrAuthFailed) || len(page.challenges) != 1 {
-		t.Fatalf("logIn error = %v after %d challenges, want ErrAuthFailed after 1", err, len(page.challenges))
+	for _, answers := range [][]string{{}, {testPassword, testPassword}} {
+		d := newDevice(t)
+		page := newTestPage(t, nil, answers)
+		_, err := logInPipe(t, d, &protocol.Login{User: testUser}, page)
+		if !errors.Is(err, ErrAuthFailed) || len(page.challenges) != 1 {
+			t.Errorf("logIn with %d answers = %v after %d challenges, want ErrAuthFailed after 1", len(answers), err,
+				len(page.challenges))
+		}
 	}
 }
 
