@@ -105,6 +105,45 @@ func TestPrompterMethodsPublicKeyFailsOver(t *testing.T) {
 	}
 }
 
+// TestPrompterAttempted logs in to devices that end the login by keyboard-interactive
+// without a prompt: the method is the last one the device took before as a part of the
+// login, or none after a page that refused to sign or a device that refused the key.
+func TestPrompterAttempted(t *testing.T) {
+	key := newKey(t, "ed25519")
+	silent := newDevice(t)
+	silent.interactive()
+	thenNothing := ssh.ServerAuthCallbacks{KeyboardInteractiveCallback: silent.config.KeyboardInteractiveCallback}
+	thenPassword := ssh.ServerAuthCallbacks{PasswordCallback: func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
+		return nil, &ssh.PartialSuccessError{Next: thenNothing}
+	}}
+	for _, c := range []struct {
+		refusal error // of the page to sign
+		verdict error // of the device on the key that signed
+		want    string
+	}{
+		{errRefusedByPage, nil, methodNone},
+		{nil, errRefusedByDevice, methodNone},
+		{nil, &ssh.PartialSuccessError{Next: thenNothing}, methodPublicKey},
+		{nil, &ssh.PartialSuccessError{Next: thenPassword}, methodPassword},
+	} {
+		d := newDevice(t)
+		d.interactive()
+		login := passwordLogin()
+		login.Key = publicBlob(t, key)
+		d.acceptKey(login.Key)
+		d.config.VerifiedPublicKeyCallback = func(ssh.ConnMetadata, ssh.PublicKey, *ssh.Permissions, string) (
+			*ssh.Permissions, error,
+		) {
+			return nil, c.verdict
+		}
+		page := newTestPage(t, key)
+		if c.refusal != nil {
+			page.sign = func(context.Context, []byte, uint32) ([]byte, error) { return nil, c.refusal }
+		}
+		checkMethod(t, d, login, page, c.want)
+	}
+}
+
 func TestPrompterChallengeOneRound(t *testing.T) {
 	d := newDevice(t)
 	d.interactive(prompt("Password: ", false, testPassword))
