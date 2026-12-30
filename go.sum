@@ -6,8 +6,8 @@ github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZb
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/stretchr/testify v1.8.0 h1:pSgiaMZlXftHpm5L7V1+rVB+AZJydKsMxsQBIJw4PKk=
 github.com/stretchr/testify v1.8.0/go.mod h1:yNjHg4UonilssWZ8iaSj1OCr/vHnekPRkoO+kdMU+MU=
-github.com/ubyte-source/go-authware/v2 v2.3.0 h1:IBrzpns8ydszd5Nx0tQqXENvBdtho8Blxv02BhcFufE=
-github.com/ubyte-source/go-authware/v2 v2.3.0/go.mod h1:KPxY41cqjWf3WiMQLF2pVuslZ76iSQ7fdqLaTBCt6zI=
+github.com/ubyte-source/go-authware/v2 v2.4.1 h1:X/CNOrlQpebB5UpeR1Ja2NdRyjflPgKv5l97BnNuB44=
+github.com/ubyte-source/go-authware/v2 v2.4.1/go.mod h1:KPxY41cqjWf3WiMQLF2pVuslZ76iSQ7fdqLaTBCt6zI=
 github.com/ubyte-source/go-jsonfast v0.4.1 h1:dfikmG4K9U8kd+jPW7IGuhc4+HXRzxsMVWJru9n4/uE=
 github.com/ubyte-source/go-jsonfast v0.4.1/go.mod h1:fHpjME9BsGjkRd/+FJW9IEGc1TObvelrAs2QfDwERlg=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
