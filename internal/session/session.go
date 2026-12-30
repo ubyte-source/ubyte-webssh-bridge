@@ -31,8 +31,8 @@ const (
 // closeAbnormal is the code of a session whose page is gone: no close frame is sent.
 // closeTooBig is the code coder/websocket closes with on a message past the read limit.
 const (
-	closeAbnormal protocol.CloseCode = 1006
-	closeTooBig                      = protocol.CloseCode(websocket.StatusMessageTooBig)
+	closeAbnormal = protocol.CloseCode(websocket.StatusAbnormalClosure)
+	closeTooBig   = protocol.CloseCode(websocket.StatusMessageTooBig)
 )
 
 // readBuffer holds a message of the page and two bytes more: coder's read limit lets
