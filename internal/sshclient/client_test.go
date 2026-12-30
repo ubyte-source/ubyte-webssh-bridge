@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math/big"
@@ -268,6 +269,40 @@ func TestLogInInsecureAlgorithms(t *testing.T) {
 				t.Errorf("Method() = %q, want %q", got, methodPassword)
 			}
 		})
+	}
+}
+
+// TestLogInPrefersTheSecureAlgorithms logs in to a device that names an insecure key
+// exchange, cipher and MAC first and also signs with ssh-rsa: the login takes the
+// secure ones.
+func TestLogInPrefersTheSecureAlgorithms(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDevice(t)
+	d.config = &ssh.ServerConfig{PasswordCallback: d.config.PasswordCallback}
+	d.config.AddHostKey(signer)
+	d.config.KeyExchanges = []string{ssh.InsecureKeyExchangeDH1SHA1, ssh.KeyExchangeCurve25519}
+	d.config.Ciphers = []string{ssh.InsecureCipherAES128CBC, ssh.CipherAES128CTR}
+	d.config.MACs = []string{ssh.InsecureHMACSHA196, ssh.HMACSHA256}
+	client, err := logInPipe(t, d, passwordLogin(), newTestPage(t, nil))
+	if err != nil {
+		t.Fatalf("logIn: %v", err)
+	}
+	conn, ok := client.client.Conn.(ssh.AlgorithmsConnMetadata)
+	if !ok {
+		t.Fatal("the connection does not tell its algorithms")
+	}
+	got := conn.Algorithms()
+	names := []string{got.KeyExchange, got.HostKey, got.Write.Cipher, got.Write.MAC}
+	want := []string{ssh.KeyExchangeCurve25519, ssh.KeyAlgoRSASHA256, ssh.CipherAES128CTR, ssh.HMACSHA256}
+	if !slices.Equal(names, want) {
+		t.Errorf("algorithms = %q, want %q", names, want)
 	}
 }
 
@@ -598,6 +633,16 @@ func TestCause(t *testing.T) {
 	}
 }
 
+func TestHostOf(t *testing.T) {
+	for target, want := range map[string]string{
+		"192.0.2.10:22": "192.0.2.10", "[2001:db8::10]:22": "2001:db8::10", "device01:2222": "device01",
+	} {
+		if got := hostOf(target); got != want {
+			t.Errorf("hostOf(%q) = %q, want %q", target, got, want)
+		}
+	}
+}
+
 func TestClientOpenRequestsXterm(t *testing.T) {
 	d := newDevice(t)
 	d.run = d.exitWith(0)
@@ -612,6 +657,11 @@ func TestClientOpenRequestsXterm(t *testing.T) {
 	}
 	if pty.Term != "xterm" || pty.Cols != 80 || pty.Rows != 24 {
 		t.Errorf("pty-req = %+v, want xterm 80x24", pty)
+	}
+	for _, mode := range []byte{ssh.TTY_OP_ISPEED, ssh.TTY_OP_OSPEED} {
+		if want := string(binary.BigEndian.AppendUint32([]byte{mode}, 38400)); !strings.Contains(pty.Modes, want) {
+			t.Errorf("modes = %q, want %q: 38400 baud", pty.Modes, want)
+		}
 	}
 }
 
