@@ -63,14 +63,15 @@ func checkNoSecret(t *testing.T, logs *logBuffer, secrets ...string) {
 	}
 }
 
-// checkPasswordRecords checks the records of a password session that exited 0.
-func checkPasswordRecords(t *testing.T, logs *logBuffer) {
+// checkPasswordRecords checks the records of a password session on target, which
+// exited 0.
+func checkPasswordRecords(t *testing.T, logs *logBuffer, target string) {
 	t.Helper()
 	started := logs.record(t, "session started")
 	authenticated := logs.record(t, "session authenticated")
 	ended := logs.record(t, "session ended")
 	for name, want := range map[string]any{
-		"level": "DEBUG", "client": testClient, "peer": testPeer, "target": started["target"],
+		"level": "DEBUG", "client": testClient, "peer": testPeer, "target": target,
 	} {
 		if started[name] != want {
 			t.Errorf("session started %s = %v, want %v", name, started[name], want)
@@ -78,7 +79,7 @@ func checkPasswordRecords(t *testing.T, logs *logBuffer) {
 	}
 	for name, want := range map[string]any{
 		"level": "INFO", "user": testUser, "method": "password", "host_key_type": "ssh-ed25519",
-		"client": testClient,
+		"client": testClient, "target": target, "session": fmt.Sprint(started["session"]),
 	} {
 		if authenticated[name] != want {
 			t.Errorf("session authenticated %s = %v, want %v", name, authenticated[name], want)
@@ -95,7 +96,8 @@ func checkPasswordRecords(t *testing.T, logs *logBuffer) {
 
 func TestRunPasswordSession(t *testing.T) {
 	d := newDevice(t, echoUntilExit)
-	r := start(t.Context(), t, testConfig(), d.listen(t))
+	target := d.listen(t)
+	r := start(t.Context(), t, testConfig(), target)
 	r.login(t, connectFrame(`,"password":"`+testPassword+`"`))
 	if err := r.page.Write(t.Context(), websocket.MessageBinary, []byte("hello")); err != nil {
 		t.Fatal(err)
@@ -116,7 +118,7 @@ func TestRunPasswordSession(t *testing.T) {
 	if code := r.closed(t); code != websocket.StatusNormalClosure {
 		t.Errorf("close code = %d, want 1000", code)
 	}
-	checkPasswordRecords(t, r.logs)
+	checkPasswordRecords(t, r.logs, target)
 	checkNoSecret(t, r.logs, testPassword, "hello")
 }
 
@@ -225,6 +227,16 @@ func TestRunKeyboardInteractive(t *testing.T) {
 	checkNoSecret(t, r.logs, "123456")
 }
 
+// answering returns what a page does that sends frame once the device's challenge came.
+func answering(frame string) func(t *testing.T, r *run) {
+	return func(t *testing.T, r *run) {
+		t.Helper()
+		r.send(t, connectFrame(""))
+		r.expect(t, "challenge")
+		r.send(t, frame)
+	}
+}
+
 func TestRunViolations(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -254,24 +266,10 @@ func TestRunViolations(t *testing.T) {
 			r.send(t, connectFrame(""))
 			r.send(t, connectFrame(""))
 		}, ""},
-		{"answers of the wrong count", func(t *testing.T, r *run) {
-			t.Helper()
-			r.send(t, connectFrame(""))
-			r.expect(t, "challenge")
-			r.send(t, `{"type":"answers","answers":["answer01"]}`)
-		}, "answer01"},
-		{"invalid answers", func(t *testing.T, r *run) {
-			t.Helper()
-			r.send(t, connectFrame(""))
-			r.expect(t, "challenge")
-			r.send(t, `{"type":"answers","answers":["answer01",1]}`)
-		}, "answer01"},
-		{"a signature while a challenge is pending", func(t *testing.T, r *run) {
-			t.Helper()
-			r.send(t, connectFrame(""))
-			r.expect(t, "challenge")
-			r.send(t, `{"type":"signature","id":1,"signature":"AAAA"}`)
-		}, ""},
+		{"an answer too few", answering(`{"type":"answers","answers":["answer01"]}`), "answer01"},
+		{"an answer too many", answering(`{"type":"answers","answers":["answer01","answer02",""]}`), "answer02"},
+		{"invalid answers", answering(`{"type":"answers","answers":["answer01",1]}`), "answer01"},
+		{"a signature while a challenge is pending", answering(`{"type":"signature","id":1,"signature":"AAAA"}`), ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1137,8 +1135,8 @@ func TestRunPageGoneWhileAsked(t *testing.T) {
 }
 
 // TestSessionDispatchAfterTheEnd dispatches frames once the session ended, as the end
-// can come while the reader acts on one: answers no one waits for are dropped, and the
-// write of input ends the SSH connection with ErrTargetLost by the end's cause.
+// can come while the reader acts on one: a connect does not block the reader, answers
+// no one waits for are dropped, and input ends the SSH connection with ErrTargetLost.
 func TestSessionDispatchAfterTheEnd(t *testing.T) {
 	shell, stop := forwardSession(t, discardInput)
 	defer stop()
@@ -1146,12 +1144,13 @@ func TestSessionDispatchAfterTheEnd(t *testing.T) {
 	s, sctx, release := newSession(t.Context(), bridge, testConfig(), "192.0.2.10:22", testClient, "",
 		discardLogger())
 	s.client, s.shell = shell.client, shell.shell
-	s.connected = true
 	s.active.Store(true)
 	s.pending.Store(uint32(protocol.KindAnswers))
 	s.cancel(errStopped)
-	if err := s.dispatch(sctx, websocket.MessageText, []byte(`{"type":"answers","answers":[]}`)); err != nil {
-		t.Errorf("dispatch answers: %v", err)
+	for _, frame := range []string{connectFrame(""), `{"type":"answers","answers":[]}`} {
+		if err := s.dispatch(sctx, websocket.MessageText, []byte(frame)); err != nil {
+			t.Errorf("dispatch %s: %v", frame, err)
+		}
 	}
 	err := s.dispatch(sctx, websocket.MessageBinary, []byte("ls\r"))
 	if !errors.Is(err, sshclient.ErrTargetLost) || !errors.Is(err, errStopped) {

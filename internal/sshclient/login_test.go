@@ -341,7 +341,7 @@ func TestPrompterZero(t *testing.T) {
 func TestPrompterMethodsNone(t *testing.T) {
 	d := newDevice(t)
 	d.config.NoClientAuth = true
-	checkMethod(t, d, passwordLogin(), newTestPage(t, nil), methodNone)
+	checkMethod(t, d, passwordLogin(), newTestPage(t, nil), "none")
 }
 
 func TestPrompterShowFails(t *testing.T) {

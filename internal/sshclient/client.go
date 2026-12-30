@@ -128,7 +128,6 @@ type rsaKey struct {
 	Type string
 	E    *big.Int
 	N    *big.Int
-	Rest []byte `ssh:"rest"`
 }
 
 // parseKey returns the public key of blob, or ErrInvalidKey for a key that is no
