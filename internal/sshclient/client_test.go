@@ -108,8 +108,10 @@ func TestDialInvalidKeyBeforeDial(t *testing.T) {
 	}
 }
 
+// TestDialPassword logs in with a password to a device that takes keys too.
 func TestDialPassword(t *testing.T) {
 	d := newDevice(t)
+	d.acceptKey(publicBlob(t, newKey(t, "ed25519")))
 	d.run = d.exitWith(0)
 	target := d.listen(t)
 	c, err := Dial(t.Context(), sshConfig(), target, *passwordLogin(), newTestPage(t, nil))

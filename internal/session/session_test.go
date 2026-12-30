@@ -461,8 +461,9 @@ func TestSessionPingWithoutPong(t *testing.T) {
 			t.Fatal("the page saw no close at 120s")
 		}
 		<-r.done
-		if failed := r.logs.record(t, "session failed"); failed["close_code"] != float64(4009) {
-			t.Errorf("session failed = %v", failed)
+		failed := r.logs.record(t, "session failed")
+		if failed["close_code"] != float64(4009) || failed["level"] != "DEBUG" {
+			t.Errorf("session failed = %v, want close_code 4009 at DEBUG", failed)
 		}
 	})
 }
