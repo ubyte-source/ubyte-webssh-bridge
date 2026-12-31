@@ -1,16 +1,16 @@
 package protocol
 
 import (
-	"encoding/base64"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
 // encodeFields returns the frame the Encode function of the type of f writes for it.
-func encodeFields(t *testing.T, f *bridgeFields) []byte {
-	t.Helper()
+func encodeFields(f *bridgeFields) []byte {
 	switch f.Type {
 	case "banner":
 		return EncodeBanner(f.Text)
@@ -21,11 +21,7 @@ func encodeFields(t *testing.T, f *bridgeFields) []byte {
 		}
 		return EncodeChallenge(c)
 	case "sign":
-		data, err := base64.StdEncoding.DecodeString(f.Data)
-		if err != nil {
-			t.Fatalf("data: %v", err)
-		}
-		return EncodeSign(f.ID, data, f.Flags)
+		return EncodeSign(f.ID, f.Data, f.Flags)
 	case "ready":
 		return EncodeReady()
 	}
@@ -36,24 +32,29 @@ func encodeFields(t *testing.T, f *bridgeFields) []byte {
 	return EncodeExit(e)
 }
 
-// checkCorpus checks that the encoder of each corpus frame of type typ writes it.
+// checkCorpus checks that the encoder of each corpus frame of type typ writes it from
+// several goroutines at once, each message in bytes of its own, which a change of an
+// earlier one leaves as they are.
 func checkCorpus(t *testing.T, typ string) {
 	t.Helper()
-	c := loadCorpus(t)
-	seen := 0
-	for i := range c.Bridge {
-		b := &c.Bridge[i]
-		if b.Fields.Type != typ {
-			continue
-		}
-		seen++
-		if got := string(encodeFields(t, &b.Fields)); got != b.Frame {
-			t.Errorf("%s: encoded %s, want %s", b.Name, got, b.Frame)
-		}
-	}
-	if seen == 0 {
+	frames := slices.DeleteFunc(loadCorpus(t).Bridge, func(b bridgeFrame) bool { return b.Fields.Type != typ })
+	if len(frames) == 0 {
 		t.Errorf("the corpus holds no %s frame", typ)
 	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 500 * len(frames) {
+				b := &frames[i%len(frames)]
+				earlier, got := encodeFields(&b.Fields), encodeFields(&b.Fields)
+				clear(earlier)
+				if string(got) != b.Frame {
+					t.Errorf("%s: encoded %s, want %s", b.Name, got, b.Frame)
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestEncodeBannerCorpus(t *testing.T) { checkCorpus(t, "banner") }

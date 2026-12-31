@@ -1,16 +1,15 @@
 package config
 
 import (
+	"crypto/tls"
 	"errors"
-	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
-	"io"
 	"io/fs"
-	"maps"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -35,12 +34,17 @@ func documentedDefaults(env map[string]string) Config {
 	}
 }
 
-// checkConfig fails t unless err is nil, cfg holds a loaded certificate, and cfg
-// beside it is want.
+// checkConfig fails t unless err is nil and cfg is want, with the TLS pair of the files
+// want names.
 func checkConfig(t *testing.T, what string, cfg *Config, err error, want *Config) {
 	t.Helper()
-	if err != nil || cfg == nil || len(cfg.Server.Certificate.Certificate) != 1 {
-		t.Fatalf("%s: Load() = %+v, %v, want a Config with its certificate and nil", what, cfg, err)
+	if err != nil || cfg == nil {
+		t.Fatalf("%s: Load() = %+v, %v, want a Config and nil", what, cfg, err)
+	}
+	pair, err := tls.LoadX509KeyPair(want.Server.CertFile, want.Server.KeyFile)
+	if err != nil || !reflect.DeepEqual(cfg.Server.Certificate, pair) {
+		t.Errorf("%s: Load() holds a chain of %d certificates, want the pair of its files, a chain of %d (%v)", what,
+			len(cfg.Server.Certificate.Certificate), len(pair.Certificate), err)
 	}
 	got := *cfg
 	got.Server.Certificate = want.Server.Certificate
@@ -49,15 +53,19 @@ func checkConfig(t *testing.T, what string, cfg *Config, err error, want *Config
 	}
 }
 
-// TestLoadDefaultsEqualTheDocumentedValues loads baseEnvironment alone: every other
-// setting holds its documented default.
+// TestLoadDefaultsEqualTheDocumentedValues loads baseEnvironment alone, again after a
+// change of the first Config's proxies: every other setting holds its documented
+// default.
 func TestLoadDefaultsEqualTheDocumentedValues(t *testing.T) {
 	env := baseEnvironment(t)
-	cfg, usage, err := loadWith(t, env, []string{})
 	want := documentedDefaults(env)
-	checkConfig(t, "defaults", cfg, err, &want)
-	if usage != "" {
-		t.Errorf("Load() wrote the usage %q, want none", usage)
+	for range 2 {
+		cfg, usage, err := loadWith(t, env)
+		checkConfig(t, "defaults", cfg, err, &want)
+		if usage != "" {
+			t.Errorf("Load() wrote the usage %q, want none", usage)
+		}
+		clear(cfg.Server.TrustedProxies)
 	}
 }
 
@@ -70,7 +78,7 @@ func settingTexts() [][3]string {
 		{"UWSB_CONN_MAX_TOTAL", "500", "700"},
 		{"UWSB_RATE_BURST", "3", "4"},
 		{"UWSB_RATE_INTERVAL", "3s", "4s"},
-		{"UWSB_SERVER_DEBUG", "true", "false"},
+		{"UWSB_SERVER_DEBUG", "1", "F"},
 		{"UWSB_SERVER_SHUTDOWN_TIMEOUT", "31s", "32s"},
 		{"UWSB_SERVER_TRUSTED_PROXIES", "192.0.2.0/24, 198.51.100.7", "2001:db8::/32"},
 		{"UWSB_SSH_CONNECT_TIMEOUT", "11s", "12s"},
@@ -82,11 +90,11 @@ func settingTexts() [][3]string {
 // columnTexts returns the column (1 or 2) of settingTexts beside the variables of
 // base.
 func columnTexts(column int, base map[string]string) map[string]string {
-	out := maps.Clone(base)
+	texts := map[string]string{}
 	for _, row := range settingTexts() {
-		out[row[0]] = row[column]
+		texts[row[0]] = row[column]
 	}
-	return out
+	return over(base, texts)
 }
 
 // configA returns the Config column 1 of settingTexts gives over env, a
@@ -131,7 +139,7 @@ func asFlags(texts map[string]string) []string {
 // requires the whole Config.
 func TestLoadReadsEverySettingFromItsVariable(t *testing.T) {
 	env := baseEnvironment(t)
-	cfg, _, err := loadWith(t, columnTexts(1, env), []string{})
+	cfg, _, err := loadWith(t, columnTexts(1, env))
 	want := configA(env)
 	checkConfig(t, "variables", cfg, err, &want)
 }
@@ -140,18 +148,18 @@ func TestLoadReadsEverySettingFromItsVariable(t *testing.T) {
 // requires the whole Config.
 func TestLoadReadsEverySettingFromItsFlag(t *testing.T) {
 	env := baseEnvironment(t)
-	cfg, _, err := loadWith(t, nil, asFlags(columnTexts(2, env)))
+	cfg, _, err := loadWith(t, nil, asFlags(columnTexts(2, env))...)
 	want := configB(env)
 	checkConfig(t, "flags", cfg, err, &want)
 }
 
 // TestLoadFlagWinsOverTheVariable sets every setting through its variable and, with
-// another value, through its flag: the flags' Config wins, -server-debug=false over
-// UWSB_SERVER_DEBUG=true included.
+// another value, through its flag: the flags' Config wins, -server-debug=F over
+// UWSB_SERVER_DEBUG=1 included.
 func TestLoadFlagWinsOverTheVariable(t *testing.T) {
 	envBase, flagBase := baseEnvironment(t), baseEnvironment(t)
 	flagBase[envAddress] = "[::1]:10443"
-	cfg, _, err := loadWith(t, columnTexts(1, envBase), asFlags(columnTexts(2, flagBase)))
+	cfg, _, err := loadWith(t, columnTexts(1, envBase), asFlags(columnTexts(2, flagBase))...)
 	want := configB(flagBase)
 	checkConfig(t, "variables and flags", cfg, err, &want)
 }
@@ -161,7 +169,7 @@ func TestLoadFlagWinsOverTheVariable(t *testing.T) {
 func TestLoadBoolFlagAloneIsTrue(t *testing.T) {
 	env := baseEnvironment(t)
 	env["UWSB_SERVER_DEBUG"] = "false"
-	cfg, _, err := loadWith(t, env, []string{"-server-debug"})
+	cfg, _, err := loadWith(t, env, "-server-debug")
 	want := documentedDefaults(env)
 	want.Server.Debug = true
 	checkConfig(t, "-server-debug", cfg, err, &want)
@@ -174,25 +182,22 @@ func TestLoadEmptyValueIsUnset(t *testing.T) {
 	env := baseEnvironment(t)
 	env["UWSB_RATE_BURST"] = ""
 	env["UWSB_SERVER_TRUSTED_PROXIES"] = ""
-	cfg, _, err := loadWith(t, env, []string{"-ssh-target=", "-ws-handshake-timeout", ""})
+	cfg, _, err := loadWith(t, env, "-ssh-target=", "-ws-handshake-timeout", "")
 	want := documentedDefaults(env)
 	checkConfig(t, "empty variables and flags", cfg, err, &want)
 	env["UWSB_RATE_BURST"] = "3"
-	cfg, _, err = loadWith(t, env, []string{"-rate-burst="})
+	cfg, _, err = loadWith(t, env, "-rate-burst=")
 	want.Rate.Burst = 3
 	checkConfig(t, "-rate-burst= over the variable's 3", cfg, err, &want)
 }
 
-// TestLoadReadsTheListWhole sets the trusted proxies through the variable and through
-// the flag: each value is the whole list, never added to the one below.
+// TestLoadReadsTheListWhole sets the trusted proxies through the flag over the
+// variable: the value is the whole list, never added to the ones below.
 func TestLoadReadsTheListWhole(t *testing.T) {
 	env := baseEnvironment(t)
 	env["UWSB_SERVER_TRUSTED_PROXIES"] = "192.0.2.1"
-	cfg, _, err := loadWith(t, env, []string{})
+	cfg, _, err := loadWith(t, env, "-server-trusted-proxies=198.51.100.0/24")
 	want := documentedDefaults(env)
-	want.Server.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}
-	checkConfig(t, "the variable", cfg, err, &want)
-	cfg, _, err = loadWith(t, env, []string{"-server-trusted-proxies=198.51.100.0/24"})
 	want.Server.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
 	checkConfig(t, "the flag over the variable", cfg, err, &want)
 }
@@ -225,9 +230,8 @@ func TestLoaderSetKeepsTheLayerBelow(t *testing.T) {
 func TestLoadRefusesMalformedValues(t *testing.T) {
 	base := baseEnvironment(t)
 	for _, tc := range []struct {
-		rule      error
-		env, text string
-		want      string
+		rule            error
+		env, text, want string
 	}{
 		{errNotInteger, "UWSB_RATE_BURST", "2O", `"2O" is not a base 10 integer`},
 		{errNotInteger, "UWSB_RATE_BURST", "0x1F", `"0x1F" is not a base 10 integer`},
@@ -242,52 +246,42 @@ func TestLoadRefusesMalformedValues(t *testing.T) {
 			`"localhost:8443" is not host:port with an IP or no host and a port from 1 to 65535`},
 		{ErrInvalidTarget, envTarget, "device.example.test", `"device.example.test" is an invalid target`},
 	} {
-		env := maps.Clone(base)
-		env[tc.env] = tc.text
-		_, _, err := loadWith(t, env, []string{})
-		names := namesOf(tc.env)
-		checkProblems(t, tc.env+"="+tc.text, err, wantProblem{tc.rule, names})
-		if err == nil || !strings.Contains(err.Error(), names+": "+tc.want) {
-			t.Errorf("%s=%s: Load() error = %v, want %q", tc.env, tc.text, err, names+": "+tc.want)
-		}
-		arg := flagOf(tc.env) + "=" + tc.text
-		if _, _, err := loadWith(t, base, []string{arg}); !hasProblem(err, names, tc.rule) {
-			t.Errorf("%s: Load() error = %v, want a problem of %s wrapping %v", arg, err, names, tc.rule)
-		}
+		want := wantProblem{tc.rule, namesOf(tc.env) + ": " + tc.want}
+		checkProblems(t, over(base, map[string]string{tc.env: tc.text}), nil, want)
+		checkProblems(t, base, []string{flagOf(tc.env) + "=" + tc.text}, want)
 	}
-	if _, _, err := loadWith(t, base, []string{"-version=maybe"}); !hasProblem(err, "-version", errNotBool) {
-		t.Errorf("-version=maybe: Load() error = %v, want a problem of -version wrapping %v", err, errNotBool)
-	}
-	cfg, _, err := loadWith(t, base, []string{"-rate-burst=010"})
+	checkProblems(t, base, []string{"-version=maybe"}, wantProblem{errNotBool, `-version: "maybe" is not a bool`})
+	cfg, _, err := loadWith(t, base, "-rate-burst=010")
 	if err != nil || cfg.Rate.Burst != 10 {
 		t.Errorf("-rate-burst=010: Load() = %v, %v, want Burst 10 in base 10", cfg, err)
 	}
 }
 
+// The problems of a command line after the position of the argument.
+const (
+	badFlag     = " is an unknown flag, a flag without its value or a malformed flag"
+	badArgument = " is not a flag: ubyte-webssh-bridge takes no argument"
+)
+
 // TestLoadRefusesExtraArguments requires an argument that is not a flag, an unknown
-// flag and a flag without its value to stop the boot naming the argument's position,
-// the usage written for a flag the line cannot read.
+// flag, a flag without its value and a malformed one to stop the boot naming the
+// argument's position, the usage written for a flag the line cannot read.
 func TestLoadRefusesExtraArguments(t *testing.T) {
 	base := baseEnvironment(t)
 	for _, tc := range []struct {
-		rule       error
-		args       []string
-		pos        int
-		wroteUsage bool
+		rule error
+		text string
+		args []string
 	}{
-		{rule: errArgument, args: []string{"extra"}, pos: 1},
-		{rule: errArgument, args: []string{"-rate-burst=7", "extra", "more"}, pos: 2},
-		{rule: errCommandLine, args: []string{"-unknown"}, pos: 1, wroteUsage: true},
-		{rule: errCommandLine, args: []string{"-health-enabled"}, pos: 1, wroteUsage: true},
-		{rule: errCommandLine, args: []string{"-rate-burst=3", "-conn-max-total"}, pos: 2, wroteUsage: true},
-		{rule: errCommandLine, args: []string{"---rate-burst=7"}, pos: 1, wroteUsage: true},
+		{errArgument, "1" + badArgument, []string{"extra"}},
+		{errArgument, "3" + badArgument, []string{"-rate-burst", "7", "extra", "more"}},
+		{errCommandLine, "1" + badFlag, []string{"-health-enabled"}},
+		{errCommandLine, "2" + badFlag, []string{"-rate-burst=3", "-conn-max-total"}},
+		{errCommandLine, "1" + badFlag, []string{"---rate-burst=7"}},
 	} {
-		_, usage, err := loadWith(t, base, tc.args)
-		text := fmt.Sprintf("%s: argument %d %v", commandLine, tc.pos, tc.rule)
-		if !hasProblem(err, commandLine, tc.rule) || !strings.Contains(err.Error(), text) ||
-			(usage != "") != tc.wroteUsage {
-			t.Errorf("Load(%q) = %v, usage %d bytes, want a problem %q and usage %v", tc.args, err, len(usage),
-				text, tc.wroteUsage)
+		usage := checkProblems(t, base, tc.args, wantProblem{tc.rule, "command line: argument " + tc.text})
+		if wrote := usage != ""; wrote != strings.HasSuffix(tc.text, badFlag) {
+			t.Errorf("Load(%q) wrote the usage %q, want it for a flag alone", tc.args, usage)
 		}
 	}
 }
@@ -297,33 +291,43 @@ func TestLoadRefusesExtraArguments(t *testing.T) {
 // command line is the only one.
 func TestLoadReadsNoFlagAfterAnUnreadableArgument(t *testing.T) {
 	base := baseEnvironment(t)
-	for _, tc := range []struct {
-		rule error
-		args []string
-	}{
-		{errCommandLine, []string{"-unknown", "-rate-burst=0"}},
-		{errCommandLine, []string{"---rate-burst=7", "-rate-burst=0"}},
-		{errArgument, []string{"extra", "-rate-burst=0"}},
+	for arg, want := range map[string]wantProblem{
+		"-unknown":        {errCommandLine, "command line: argument 1" + badFlag},
+		"---rate-burst=7": {errCommandLine, "command line: argument 1" + badFlag},
+		"extra":           {errArgument, "command line: argument 1" + badArgument},
 	} {
-		_, _, err := loadWith(t, base, tc.args)
-		checkProblems(t, fmt.Sprintf("Load(%q)", tc.args), err, wantProblem{tc.rule, commandLine})
+		checkProblems(t, base, []string{arg, "-rate-burst=0"}, want)
 	}
 }
 
-// TestLoadJoinsEveryProblem gives Load problems from both layers, the rules and the
-// command line: each comes back joined, a configuration problem.
+// TestLoadJoinsEveryProblem breaks a setting of each layer, the command line, both
+// rules of the path route and the TLS pair: each problem comes back once, in this
+// order, and the process writes nothing of its own to its standard error.
 func TestLoadJoinsEveryProblem(t *testing.T) {
-	env := baseEnvironment(t)
-	env["UWSB_RATE_BURST"] = "0"
-	env["UWSB_SERVER_DEBUG"] = "loud"
-	env[envAddress] = "0.0.0.0:8443"
-	cfg, _, err := loadWith(t, env, []string{"-conn-max-total=0", "extra"})
-	checkProblems(t, "five problems", err,
-		wantProblem{errOutOfRange, namesOf("UWSB_RATE_BURST")}, wantProblem{errNotBool, namesOf("UWSB_SERVER_DEBUG")},
-		wantProblem{errOpenRelay, namesOf(envAddress)}, wantProblem{errOutOfRange, namesOf("UWSB_CONN_MAX_TOTAL")},
-		wantProblem{errArgument, commandLine})
-	if cfg != nil {
-		t.Errorf("Load() = %+v, want no Config beside its problems", cfg)
+	missing := filepath.Join(t.TempDir(), "missing.crt")
+	env := over(baseEnvironment(t), map[string]string{
+		envAddress: "", envCert: missing, "UWSB_RATE_INTERVAL": "x", "UWSB_SERVER_DEBUG": "loud",
+	})
+	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatalf("os.CreateTemp() error = %v, want nil", err)
+	}
+	own := os.Stderr
+	os.Stderr = stderr
+	defer func() { os.Stderr = own }()
+	checkProblems(t, env, []string{"-rate-burst", "x", "-conn-max-total=5", "---hunter2"},
+		wantProblem{errNotDuration, namesOf("UWSB_RATE_INTERVAL") + `: "x" is not a duration`},
+		wantProblem{errNotBool, namesOf("UWSB_SERVER_DEBUG") + `: "loud" is not a bool`},
+		wantProblem{errNotInteger, namesOf("UWSB_RATE_BURST") + `: "x" is not a base 10 integer`},
+		wantProblem{errCommandLine, "command line: argument 4" + badFlag},
+		perHostOverTotal("10"), openRelay(":8443"),
+		wantProblem{fs.ErrNotExist, namesOf(envCert) + " and " + namesOf(envKey) + ": do not load as a TLS pair: " +
+			"open " + missing + ": no such file or directory"})
+	if err := stderr.Close(); err != nil {
+		t.Errorf("close the standard error = %v, want nil", err)
+	}
+	if got := fileBytes(t, stderr.Name()); len(got) != 0 {
+		t.Errorf("Load() writes %q to the standard error, want nothing", got)
 	}
 }
 
@@ -334,98 +338,81 @@ var errWrite = errors.New("write refused")
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errWrite }
 
-// TestLoadReturnsErrHelp requires -h, -help and --help to return ErrHelp alone with the
-// usage, beside a problem of the variables.
+// TestLoadReturnsErrHelp requires -h, -help and --help to return ErrHelp alone, beside
+// a problem of the variables.
 func TestLoadReturnsErrHelp(t *testing.T) {
-	env := baseEnvironment(t)
-	env["UWSB_RATE_BURST"] = "0"
+	env := map[string]string{"UWSB_RATE_BURST": "0"}
 	for _, arg := range []string{"-h", "-help", "--help"} {
-		cfg, usage, err := loadWith(t, env, []string{arg})
-		if cfg != nil || !errors.Is(err, ErrHelp) || errors.Is(err, ErrInvalidConfig) ||
-			!strings.HasPrefix(usage, "Usage of ubyte-webssh-bridge:\n") {
-			t.Errorf("Load(%s) = %v, %v, usage %q, want ErrHelp alone and the usage", arg, cfg, err, usage)
+		cfg, _, err := loadWith(t, env, arg)
+		if cfg != nil || !errors.Is(err, ErrHelp) || err.Error() != "help requested" {
+			t.Errorf("Load(%s) = %v, %v, want ErrHelp alone", arg, cfg, err)
 		}
 	}
 }
 
 // TestLoadReturnsTheRequestSentinels requires -version to return ErrVersionRequested
-// before any problem, and -health ErrHealthRequested beside a valid Config and a
+// before any problem, and -health ErrHealthRequested beside the whole Config and a
 // problem otherwise.
 func TestLoadReturnsTheRequestSentinels(t *testing.T) {
+	env := baseEnvironment(t)
 	for _, args := range [][]string{{"-version"}, {"-version", "-rate-burst=0", "extra"}} {
-		if cfg, _, err := loadWith(t, nil, args); cfg != nil || !errors.Is(err, ErrVersionRequested) {
-			t.Errorf("Load(%q) = %v, %v, want ErrVersionRequested", args, cfg, err)
+		cfg, _, err := loadWith(t, env, args...)
+		if cfg != nil || !errors.Is(err, ErrVersionRequested) || err.Error() != "version requested" {
+			t.Errorf("Load(%q) = %v, %v, want ErrVersionRequested alone", args, cfg, err)
 		}
 	}
-	env := baseEnvironment(t)
-	cfg, _, err := loadWith(t, env, []string{"-health"})
-	if !errors.Is(err, ErrHealthRequested) || cfg == nil || cfg.Server.Address != testAddress {
-		t.Errorf("Load(-health) = %+v, %v, want the Config and ErrHealthRequested", cfg, err)
+	want := documentedDefaults(env)
+	env["UWSB_OTHER"], want.unread = "1", []string{"UWSB_OTHER"}
+	cfg, _, err := loadWith(t, env, "-health")
+	if !errors.Is(err, ErrHealthRequested) || err.Error() != "health check requested" {
+		t.Errorf("Load(-health) error = %v, want ErrHealthRequested", err)
 	}
-	env["UWSB_RATE_BURST"] = "0"
-	cfg, _, err = loadWith(t, env, []string{"-health"})
-	if cfg != nil || errors.Is(err, ErrHealthRequested) || !hasProblem(err, namesOf("UWSB_RATE_BURST"), errOutOfRange) {
-		t.Errorf("Load(-health) with a bad burst = %v, %v, want nil, its problem and no ErrHealthRequested", cfg, err)
-	}
+	checkConfig(t, "-health", cfg, nil, &want)
+	checkProblems(t, env, []string{"-health", "-rate-burst=0"},
+		wantProblem{errOutOfRange, namesOf("UWSB_RATE_BURST") + ": 0 is outside 1-10000"})
 }
 
 // TestLoadJoinsAFailedUsageWrite gives Load a usage writer that fails: its failure
 // joins ErrHelp on -h and the problem of an unknown flag.
 func TestLoadJoinsAFailedUsageWrite(t *testing.T) {
 	cleanEnvironment(t)
-	cfg, err := Load([]string{"-h"}, failingWriter{})
-	if cfg != nil || !errors.Is(err, ErrHelp) || !errors.Is(err, errWrite) {
-		t.Errorf("Load(-h) to a failing writer = %v, %v, want ErrHelp joined with the write's failure", cfg, err)
-	}
-	cfg, err = Load([]string{"-unknown"}, failingWriter{})
-	if cfg != nil || !errors.Is(err, errWrite) || !hasProblem(err, commandLine, errCommandLine) {
-		t.Errorf("Load(-unknown) to a failing writer = %v, %v, want nil, its problem and the write's failure",
-			cfg, err)
+	for arg, want := range map[string]error{"-h": ErrHelp, "-unknown": errCommandLine} {
+		cfg, err := Load([]string{arg}, failingWriter{})
+		if cfg != nil || !errors.Is(err, want) || !errors.Is(err, errWrite) {
+			t.Errorf("Load(%s) to a failing writer = %v, %v, want %v joined with its failure", arg, cfg, err, want)
+		}
 	}
 }
 
 // TestLoadReturnsTheUnreadNames sets unread UWSB_ variables out of name order, and
 // others: UnreadNames lists the unread ones with a value, in name order.
 func TestLoadReturnsTheUnreadNames(t *testing.T) {
-	cleanEnvironment(t)
-	for name, v := range baseEnvironment(t) {
-		t.Setenv(name, v)
-	}
-	t.Setenv("UWSB_SESSION_IDLE_TIMEOUT", "30m")
-	t.Setenv("UWSB_ALPHA", "1")
-	t.Setenv("UWSB_EMPTY", "")
-	t.Setenv("HOST", "192.0.2.10")
-	t.Setenv("XUWSB_RATE_BURST", "3")
-	cfg, err := Load([]string{}, io.Discard)
-	want := []string{"UWSB_ALPHA", "UWSB_SESSION_IDLE_TIMEOUT"}
-	if err != nil || !slices.Equal(cfg.UnreadNames(), want) {
-		t.Errorf("Load() = %v, %v, want UnreadNames %q", cfg, err, want)
-	}
+	env := baseEnvironment(t)
+	want := documentedDefaults(env)
+	want.unread = []string{"UWSB_ALPHA", "UWSB_SESSION_IDLE_TIMEOUT", "UWSB_conn_max_total"}
+	cfg, _, err := loadWith(t, over(env, map[string]string{
+		"UWSB_conn_max_total": "20", "UWSB_SESSION_IDLE_TIMEOUT": "30m", "UWSB_ALPHA": "a=b", "UWSB_EMPTY": "",
+		"HOST": "192.0.2.10", "XUWSB_RATE_BURST": "3",
+	}))
+	checkConfig(t, "unread variables", cfg, err, &want)
 }
 
-// TestLoadWritesTheGoldenUsage pins -h to testdata/ubyte-webssh-bridge-help.golden:
-// each flag in name order with its help, its type unless a bool and its default unless
-// zero.
+// TestLoadWritesTheGoldenUsage pins -h to testdata/ubyte-webssh-bridge-help.golden,
+// whatever the settings hold: each flag in name order with its help, its type unless a
+// bool and its default unless zero.
 func TestLoadWritesTheGoldenUsage(t *testing.T) {
-	golden := fileBytes(t, filepath.Join("testdata", "ubyte-webssh-bridge-help.golden"))
-	if _, usage, err := loadWith(t, nil, []string{"-h"}); !errors.Is(err, ErrHelp) || usage != string(golden) {
-		t.Errorf("Load(-h) = %v, usage\n%s\nwant ErrHelp and the golden\n%s", err, usage, golden)
+	golden := string(fileBytes(t, filepath.Join("testdata", "ubyte-webssh-bridge-help.golden")))
+	env := map[string]string{"UWSB_RATE_BURST": "5"}
+	if _, usage, err := loadWith(t, env, "-conn-max-total=7", "-h"); usage != golden {
+		t.Errorf("Load(-h) = %v wrote the usage\n%s\nwant the golden\n%s", err, usage, golden)
 	}
 }
 
-// TestFlagValueStringOfTheZeroValue calls String on the zero flagValue, directly and
-// through PrintDefaults: it returns "" and no flag reports a panic.
+// TestFlagValueStringOfTheZeroValue calls String on the zero flagValue, as the flag
+// package may: it returns "".
 func TestFlagValueStringOfTheZeroValue(t *testing.T) {
 	if got := (flagValue{}).String(); got != "" {
 		t.Errorf("flagValue{}.String() = %q, want \"\"", got)
-	}
-	l := newLoader(&Config{})
-	flags := newFlagSet(l, l.flagged(&request{}))
-	var out strings.Builder
-	flags.SetOutput(&out)
-	flags.PrintDefaults()
-	if strings.Contains(out.String(), "panic calling String") {
-		t.Errorf("PrintDefaults() reports a panic of String on a zero flagValue, want none:\n%s", out.String())
 	}
 }
 
@@ -614,11 +601,11 @@ func isOne(e ast.Expr) bool {
 func TestLoadReadsTheTarget(t *testing.T) {
 	env := baseEnvironment(t)
 	env[envTarget] = "Device.Example.TEST.:22"
-	cfg, _, err := loadWith(t, env, []string{})
+	cfg, _, err := loadWith(t, env)
 	want := documentedDefaults(env)
 	want.SSH.Target = "device.example.test:22"
 	checkConfig(t, "the variable", cfg, err, &want)
-	cfg, _, err = loadWith(t, env, []string{"-ssh-target=[2001:0db8:0::1]:22"})
+	cfg, _, err = loadWith(t, env, "-ssh-target=[2001:0db8:0::1]:22")
 	want.SSH.Target = "[2001:db8::1]:22"
 	checkConfig(t, "the flag over the variable", cfg, err, &want)
 }

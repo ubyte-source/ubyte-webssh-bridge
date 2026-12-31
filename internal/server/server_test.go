@@ -57,14 +57,14 @@ func TestNewCapsEachRoute(t *testing.T) {
 	}
 }
 
-// TestPathTargetWrapsTheInvalidTarget reads a path whose host is no host name: the
-// error is config.ErrInvalidTarget.
+// TestPathTargetWrapsTheInvalidTarget reads a path whose host is no host name: no
+// target and config.ErrInvalidTarget.
 func TestPathTargetWrapsTheInvalidTarget(t *testing.T) {
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ws/a%20b/22", http.NoBody)
 	r.SetPathValue("host", "a b")
 	r.SetPathValue("port", "22")
-	if _, err := pathTarget(r); !errors.Is(err, config.ErrInvalidTarget) {
-		t.Errorf("pathTarget(a b) = %v, want config.ErrInvalidTarget", err)
+	if target, err := pathTarget(r); target != "" || !errors.Is(err, config.ErrInvalidTarget) {
+		t.Errorf("pathTarget(a b) = %q, %v, want none and config.ErrInvalidTarget", target, err)
 	}
 }
 
@@ -229,26 +229,57 @@ func TestServeStopOutlastsTheBudget(t *testing.T) {
 	}
 }
 
-// TestServeReturnsTheFailureOfTheListener serves on a closed listener: Serve returns
-// the failure, wrapped.
-func TestServeReturnsTheFailureOfTheListener(t *testing.T) {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() = %v, want nil", err)
-	}
-	if err = ln.Close(); err != nil {
-		t.Fatalf("Close() = %v, want nil", err)
-	}
-	log, _ := newLogger()
-	err = New(testConfig(testTarget), log).Serve(t.Context(), ln)
-	if err == nil || !errors.Is(err, net.ErrClosed) || !strings.HasPrefix(err.Error(), "serve: ") {
-		t.Errorf("Serve(a closed listener) = %v, want serve: and net.ErrClosed", err)
-	}
+// slowListener is a listener without connections that takes 2 s to close: Accept ends
+// once it closed or when fails says so, and closing is when its close began.
+type slowListener struct {
+	closed  chan struct{}
+	fails   <-chan time.Time
+	closing time.Time
 }
 
-// TestServerStopLogsPastTheBudget stops with a session that outlasts the budget: the
-// stop waits the budget, then logs it at error.
+func (l *slowListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.closed:
+	case <-l.fails:
+	}
+	return nil, net.ErrClosed
+}
+
+func (l *slowListener) Close() error {
+	l.closing = time.Now()
+	time.Sleep(2 * time.Second)
+	close(l.closed)
+	return nil
+}
+
+func (*slowListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// TestServeReturnsTheFailureOfTheListener serves on a listener that fails while a
+// session outlasts the budget: Serve waits the budget, logs it under its context, and
+// returns the failure, wrapped.
+func TestServeReturnsTheFailureOfTheListener(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log, buffer := newLogger()
+		s := New(testConfig(testTarget), log)
+		s.sessions.Add(1)
+		start := time.Now()
+		err := s.Serve(marked(t.Context()), &slowListener{closed: make(chan struct{}), fails: time.After(0)})
+		s.sessions.Done()
+		if !errors.Is(err, net.ErrClosed) || !strings.HasPrefix(err.Error(), "serve: ") {
+			t.Errorf("Serve(a failing listener) = %v, want serve: and net.ErrClosed", err)
+		}
+		if got := time.Since(start); got != 7*time.Second {
+			t.Errorf("Serve returned after %v, want the 2s of the close and the budget of 5s", got)
+		}
+		if rec := buffer.record(t, "stop outlasted the budget"); rec["mark"] != testMark {
+			t.Errorf("record = %v, want the mark %q of the serve context", rec, testMark)
+		}
+	})
+}
+
+// TestServerStopLogsPastTheBudget stops with a listener slow to close and a session
+// that outlasts the budget: the lifetime ends and the listener closes at once, and the
+// stop spends one budget on both, then logs it at error.
 func TestServerStopLogsPastTheBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		log, buffer := newLogger()
@@ -256,15 +287,24 @@ func TestServerStopLogsPastTheBudget(t *testing.T) {
 		cfg.Server.ShutdownTimeout = 3 * time.Second
 		s := New(cfg, log)
 		s.sessions.Add(1)
-		ended := false
+		srv, ln := &http.Server{ReadHeaderTimeout: time.Second}, &slowListener{closed: make(chan struct{})}
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(ln) }()
+		synctest.Wait()
+		var ended time.Time
 		start := time.Now()
-		s.stop(t.Context(), &http.Server{ReadHeaderTimeout: time.Second}, func() { ended = true })
+		s.stop(t.Context(), srv, func() { ended = time.Now() })
 		s.sessions.Done()
-		recs := buffer.records("stop outlasted the budget")
-		if !ended || time.Since(start) != 3*time.Second || len(recs) != 1 ||
-			!strings.Contains(fmt.Sprint(recs[0]["error"]), context.DeadlineExceeded.Error()) {
-			t.Errorf("stop: ended %v after %v, records %v, want the lifetime ended, 3s and the deadline logged",
-				ended, time.Since(start), recs)
+		if !ended.Equal(start) || !ln.closing.Equal(start) || time.Since(start) != 3*time.Second {
+			t.Errorf("stop: lifetime ended at %v, listener closed at %v, returned after %v, want both at %v and 3s",
+				ended, ln.closing, time.Since(start), start)
+		}
+		rec := buffer.record(t, "stop outlasted the budget")
+		if !strings.Contains(fmt.Sprint(rec["error"]), context.DeadlineExceeded.Error()) {
+			t.Errorf("record = %v, want the deadline", rec)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("srv.Serve() = %v, want http.ErrServerClosed", err)
 		}
 	})
 }

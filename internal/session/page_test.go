@@ -3,6 +3,8 @@ package session
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -17,8 +19,8 @@ func TestSessionBanner(t *testing.T) {
 	d.config.BannerCallback = func(ssh.ConnMetadata) string { return "Authorized use only.\r\n" }
 	r := start(t.Context(), t, testConfig(), d.listen(t))
 	r.send(t, connectFrame(`,"password":"`+testPassword+`"`))
-	if banner := r.expect(t, "banner"); banner["text"] != "Authorized use only.\r\n" {
-		t.Errorf("banner = %v", banner)
+	if got, want := r.expect(t, "banner")["text"], "Authorized use only.\r\n"; got != want {
+		t.Errorf("banner = %q, want %q", got, want)
 	}
 	r.expect(t, "exit")
 }
@@ -34,8 +36,8 @@ func TestSessionSignPageGone(t *testing.T) {
 		if err := page.CloseNow(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Sign(t.Context(), []byte("data"), 0); !errors.Is(err, errPageGone) {
-			t.Errorf("Sign error = %v, want errPageGone", err)
+		if sig, err := s.Sign(t.Context(), []byte("data"), 0); sig != nil || !errors.Is(err, errPageGone) {
+			t.Errorf("Sign = %v, %v, want none and errPageGone", sig, err)
 		}
 		if got := closeCode(context.Cause(sctx)); got != closeAbnormal {
 			t.Errorf("close code = %d, want 1006", got)
@@ -47,37 +49,22 @@ func TestSessionSignPageGone(t *testing.T) {
 }
 
 // TestSessionAskEnded asks a page that answers nothing under a context that ended:
-// Sign and Answer return its cause, and the page owes no answer any more.
+// Sign and Answer return its cause alone, and the page owes no answer.
 func TestSessionAskEnded(t *testing.T) {
-	cases := []struct {
-		name string
-		ask  func(ctx context.Context, s *session) error
-	}{
-		{"Sign", func(ctx context.Context, s *session) error {
-			_, err := s.Sign(ctx, []byte("data"), 0)
-			return err
-		}},
-		{"Answer", func(ctx context.Context, s *session) error {
-			_, err := s.Answer(ctx, protocol.Challenge{Prompts: []protocol.Prompt{{Text: "Code: "}}})
-			return err
-		}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				s, release := outputSession(t)
-				defer release()
-				ctx, cancel := context.WithCancelCause(t.Context())
-				cancel(errStopped)
-				if err := c.ask(ctx, s); !errors.Is(err, errStopped) {
-					t.Errorf("error = %v, want errStopped", err)
-				}
-				if s.accepts(protocol.KindSignature) || s.accepts(protocol.KindAnswers) {
-					t.Error("the session takes an answer that no one waits for")
-				}
-			})
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s, release := outputSession(t)
+		defer release()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(errStopped)
+		sig, err := s.Sign(ctx, []byte("data"), 0)
+		if owed := s.pending.Load(); sig != nil || !errors.Is(err, errStopped) || owed != 0 {
+			t.Errorf("Sign = %v, %v, answer owed %d, want none, errStopped and 0", sig, err, owed)
+		}
+		values, err := s.Answer(ctx, protocol.Challenge{Prompts: []protocol.Prompt{{Text: "Code: "}}})
+		if owed := s.pending.Load(); values != nil || !errors.Is(err, errStopped) || owed != 0 {
+			t.Errorf("Answer = %v, %v, answer owed %d, want none, errStopped and 0", values, err, owed)
+		}
+	})
 }
 
 // TestSessionSignTakesTheAnswerOfItsRequest asks a second signature: the answer to the
@@ -96,8 +83,8 @@ func TestSessionSignTakesTheAnswerOfItsRequest(t *testing.T) {
 			defer release()
 			s.signID = 1
 			go func() { s.messages <- tc.answer }()
-			if _, err := s.Sign(t.Context(), []byte("data"), 0); !errors.Is(err, tc.want) {
-				t.Errorf("Sign answered by %+v = %v, want %v", tc.answer, err, tc.want)
+			if sig, err := s.Sign(t.Context(), []byte("data"), 0); sig != nil || !errors.Is(err, tc.want) {
+				t.Errorf("Sign answered by %+v = %v, %v, want none and %v", tc.answer, sig, err, tc.want)
 			}
 		})
 	}
@@ -116,13 +103,21 @@ func TestSessionHostKey(t *testing.T) {
 		_ = s.hostKeyAttrs()
 	}
 	wg.Wait()
-	attrs := s.hostKeyAttrs()
-	if len(attrs) != 2 || attrs[0].Value.String() != "ssh-ed25519" || attrs[1].Value.String() != "SHA256:user01" {
-		t.Errorf("attributes = %v", attrs)
+	want := []slog.Attr{slog.String("host_key_type", "ssh-ed25519"), slog.String("host_key_sha256", "SHA256:user01")}
+	if attrs := s.hostKeyAttrs(); !slices.EqualFunc(attrs, want, slog.Attr.Equal) {
+		t.Errorf("attributes = %v, want %v", attrs, want)
 	}
 }
 
+// TestSessionAnswerOfAnotherKind refuses a sign request that no one made: the reader
+// ends the session, and so does Answer, though its challenge has no prompt to answer.
 func TestSessionAnswerOfAnotherKind(t *testing.T) {
+	s, release := outputSession(t)
+	defer release()
+	go func() { s.messages <- protocol.Refusal{ID: 1} }()
+	if values, err := s.Answer(t.Context(), protocol.Challenge{}); values != nil || !errors.Is(err, errViolation) {
+		t.Errorf("Answer = %v, %v, want none and errViolation", values, err)
+	}
 	r := start(t.Context(), t, testConfig(), interactiveDevice(t).listen(t))
 	r.send(t, connectFrame(""))
 	r.expect(t, "challenge")

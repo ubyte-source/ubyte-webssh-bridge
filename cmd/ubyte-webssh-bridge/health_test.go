@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"strconv"
@@ -24,45 +26,42 @@ func TestProbeAddressReachesTheListener(t *testing.T) {
 	}
 }
 
-// TestProbeConnectsToAListener probes a listener the test opens: exitClean and no
-// record.
+// TestProbeConnectsToAListener probes a listener the test opens: exitClean, no record
+// and the connection closed.
 func TestProbeConnectsToAListener(t *testing.T) {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() = %v, want nil", err)
-	}
-	defer closeListener(t, ln)
+	ln := listen(t, "127.0.0.1:0")
 	var out strings.Builder
 	got := probe(t.Context(), newLogger(&out, slog.LevelInfo), ln.Addr().String())
 	if got != exitClean || out.Len() != 0 {
 		t.Errorf("probe() = %d, records %q, want %d and none", got, out.String(), exitClean)
 	}
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("Accept() = %v, want nil", err)
+	}
+	if err = conn.SetReadDeadline(time.Now().Add(awaitBound)); err != nil {
+		t.Fatalf("SetReadDeadline() = %v, want nil", err)
+	}
+	n, err := conn.Read(make([]byte, 1))
+	if cerr := conn.Close(); !errors.Is(err, io.EOF) || cerr != nil {
+		t.Errorf("the probe's connection reads %d bytes, %v and closes with %v, want EOF and nil", n, err, cerr)
+	}
 }
 
 // TestProbeFailsWithoutAListener probes a port nothing listens on: exitFailure and the
-// record naming the address.
+// record, under the context, that names the address dialed.
 func TestProbeFailsWithoutAListener(t *testing.T) {
 	var out strings.Builder
-	if got := probe(t.Context(), newLogger(&out, slog.LevelInfo), refusedAddress); got != exitFailure {
-		t.Errorf("probe() = %d, want %d", got, exitFailure)
-	}
-	recs := recordsOf(out.String(), "health probe failed")
-	if len(recs) != 1 || recs[0]["address"] != refusedAddress || recs[0]["level"] != "ERROR" ||
-		recs[0]["error"] == nil {
-		t.Errorf("records %q, want one at error with the address and the error", out.String())
+	ctx, log := markedLogger(t, &out)
+	if got := probe(ctx, log, refusedAddress); got != exitFailure || untimed(out.String()) != probeFailed {
+		t.Errorf("probe() = %d, records %q, want %d and %q", got, out.String(), exitFailure, probeFailed)
 	}
 }
 
 // TestProbeEndsWithTheContext probes a listener under a canceled context: the dial
 // ends at once with the context, exitFailure.
 func TestProbeEndsWithTheContext(t *testing.T) {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() = %v, want nil", err)
-	}
-	defer closeListener(t, ln)
+	ln := listen(t, "127.0.0.1:0")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var out strings.Builder

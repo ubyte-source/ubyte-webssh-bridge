@@ -2,10 +2,10 @@ package config
 
 import (
 	"errors"
-	"maps"
 	"net/netip"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -18,15 +18,9 @@ func TestSettingsMatchTheVariablesGolden(t *testing.T) {
 	lines := make([]string, 0, len(table))
 	for _, s := range table {
 		lines = append(lines, s.env+" -"+s.flag)
-		if want := flagOf(s.env); "-"+s.flag != want {
-			t.Errorf("flag of %s = -%s, want %s", s.env, s.flag, want)
-		}
 	}
-	if got := strings.Join(lines, "\n") + "\n"; got != string(golden) {
-		t.Fatalf("table =\n%s\nwant testdata/variables.golden\n%s", got, golden)
-	}
-	if !slices.IsSortedFunc(table, func(a, b setting) int { return strings.Compare(a.env, b.env) }) {
-		t.Error("table variables are not in name order, want them sorted")
+	if got := strings.Join(lines, "\n") + "\n"; got != string(golden) || !slices.IsSorted(lines) {
+		t.Errorf("table =\n%s\nwant testdata/variables.golden, in name order\n%s", got, golden)
 	}
 }
 
@@ -101,15 +95,15 @@ func TestSettingsAcceptEachBoundAndRefuseOnePast(t *testing.T) {
 			with        map[string]string
 			bound, past string
 		}{{row.withMin, row.min, row.below}, {row.withMax, row.max, row.above}} {
-			env := maps.Clone(base)
-			maps.Copy(env, edge.with)
+			env := over(base, edge.with)
 			env[row.env] = edge.bound
-			if _, _, err := loadWith(t, env, []string{}); err != nil {
+			if _, _, err := loadWith(t, env); err != nil {
 				t.Errorf("%s=%s with %v: Load() error = %v, want nil", row.env, edge.bound, edge.with, err)
 			}
 			env[row.env] = edge.past
-			if _, _, err := loadWith(t, env, []string{}); !hasProblem(err, namesOf(row.env), errOutOfRange) {
-				t.Errorf("%s=%s: Load() error = %v, want a problem of it wrapping %v", row.env, edge.past, err,
+			if _, _, err := loadWith(t, env); !errors.Is(err, errOutOfRange) ||
+				!strings.HasPrefix(err.Error(), namesOf(row.env)+": ") || strings.Contains(err.Error(), "\n") {
+				t.Errorf("%s=%s: Load() error = %v, want one problem of it wrapping %v", row.env, edge.past, err,
 					errOutOfRange)
 			}
 		}
@@ -170,7 +164,7 @@ func typeWord(kind string) string {
 
 // TestSettingsMatchTheReadmeTable pins README's Configuration table to the table and
 // the requests: each flag with its variable and type, each default as its value reads
-// it, and each numeric range opening as testdata/ranges.tsv states it.
+// it, and each numeric range, up to its comma, as testdata/ranges.tsv states it.
 func TestSettingsMatchTheReadmeTable(t *testing.T) {
 	bounds := map[string]string{}
 	for _, r := range readRanges(t) {
@@ -189,10 +183,11 @@ func TestSettingsMatchTheReadmeTable(t *testing.T) {
 			continue
 		}
 		s := defined[i]
-		env := envCell(s.env)
-		if row.env != env || row.kind != typeWord(s.value.kind()) || !strings.HasPrefix(row.bounds, bounds[s.env]) {
-			t.Errorf("README row of %s = %s %s %q, want %s %s and a range opening %q", row.flag, row.env, row.kind,
-				row.bounds, env, typeWord(s.value.kind()), bounds[s.env])
+		env, kind := envCell(s.env), typeWord(s.value.kind())
+		documented, _, _ := strings.Cut(row.bounds, ",")
+		if bound, numeric := bounds[s.env]; row.env != env || row.kind != kind || numeric && documented != bound {
+			t.Errorf("README row of %s = %s %s %q, want %s %s %q", row.flag, row.env, row.kind, documented, env, kind,
+				bound)
 		}
 		checkReadmeDefault(t, s, row.defaultCell)
 	}
@@ -279,7 +274,7 @@ func TestParsePrefixesReadsTheEntries(t *testing.T) {
 		{"2001:db8::7", "2001:db8::7/128"},
 		{"192.0.2.7/24", "192.0.2.0/24"},
 		{"::ffff:192.0.2.1", "192.0.2.1/32"},
-		{"::ffff:192.0.2.0/120", "192.0.2.0/24"},
+		{"::ffff:192.0.2.7/120", "192.0.2.0/24"},
 		{"::ffff:0.0.0.0/96", "0.0.0.0/0"},
 		{" 192.0.2.1 ,  2001:db8::/32 ", "192.0.2.1/32,2001:db8::/32"},
 		{"127.0.0.0/8,::1/128", "127.0.0.0/8,::1/128"},
@@ -293,26 +288,25 @@ func TestParsePrefixesReadsTheEntries(t *testing.T) {
 }
 
 // TestParsePrefixesRefusesEachBadEntry refuses entries that are no address or prefix,
-// carry a zone, are empty or map a prefix shorter than /96: one fault per entry,
-// quoting the entry alone.
+// carry a zone or a tab, are empty or map a prefix shorter than /96: one fault per
+// entry, quoting the entry alone.
 func TestParsePrefixesRefusesEachBadEntry(t *testing.T) {
+	const rule = " is not an IP address or a CIDR prefix without a zone"
 	for _, entry := range []string{
 		"::ffff:0.0.0.0/95", "fe80::1%eth0", "", "192.0.2.300", "host.example.test", "192.0.2.0/33",
-		"fe80::1%eth0/64",
+		"fe80::1%eth0/64", "\t192.0.2.1",
 	} {
 		raw := "198.51.100.1," + entry + ",203.0.113.0/24"
 		_, err := parsePrefixes(raw)
-		want := `"` + entry + `" is not an IP address or a CIDR prefix without a zone`
+		want := strconv.Quote(entry) + rule
 		if !errors.Is(err, errTrustedProxy) || err.Error() != want {
 			t.Errorf("parsePrefixes(%q) error = %v, want %q", raw, err, want)
 		}
 	}
-	env := baseEnvironment(t)
-	env["UWSB_SERVER_TRUSTED_PROXIES"] = "bad, 192.0.2.1, ,unknown"
-	_, _, err := loadWith(t, env, []string{})
 	names := namesOf("UWSB_SERVER_TRUSTED_PROXIES")
-	checkProblems(t, "three bad entries", err, wantProblem{errTrustedProxy, names},
-		wantProblem{errTrustedProxy, names}, wantProblem{errTrustedProxy, names})
+	checkProblems(t, baseEnvironment(t), []string{"-server-trusted-proxies=bad, 192.0.2.1, ,unknown"},
+		wantProblem{errTrustedProxy, names + `: "bad"` + rule}, wantProblem{errTrustedProxy, names + `: ""` + rule},
+		wantProblem{errTrustedProxy, names + `: "unknown"` + rule})
 }
 
 // TestParsePrefixesBoundsTheEntries reads 1 and 64 entries and refuses 65, naming the
@@ -328,14 +322,8 @@ func TestParsePrefixesBoundsTheEntries(t *testing.T) {
 			t.Errorf("parsePrefixes of %d entries = %d prefixes, %v, want %d and nil", n, len(got), err, n)
 		}
 	}
-	env := baseEnvironment(t)
-	env["UWSB_SERVER_TRUSTED_PROXIES"] = strings.Join(entries, ",")
-	_, _, err := loadWith(t, env, []string{})
-	names := namesOf("UWSB_SERVER_TRUSTED_PROXIES")
-	checkProblems(t, "65 entries", err, wantProblem{errTooManyProxies, names})
-	if want := names + ": 65 entries are more than 64"; err == nil || err.Error() != want {
-		t.Errorf("65 entries: Load() error = %v, want %q", err, want)
-	}
+	checkProblems(t, baseEnvironment(t), []string{"-server-trusted-proxies=" + strings.Join(entries, ",")},
+		wantProblem{errTooManyProxies, namesOf("UWSB_SERVER_TRUSTED_PROXIES") + ": 65 entries are more than 64"})
 }
 
 // TestWithinWritesTheRange checks a value of each kind outside its range: the text

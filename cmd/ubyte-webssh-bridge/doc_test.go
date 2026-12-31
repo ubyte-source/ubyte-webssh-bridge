@@ -1,11 +1,15 @@
 package main
 
 import (
-	"encoding/json/v2"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"os"
-	"strings"
+	"regexp"
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 )
@@ -14,35 +18,62 @@ import (
 // place of the tests.
 const runMainEnv = "CMD_UBYTE_WEBSSH_BRIDGE_RUN_MAIN"
 
-// TestMain runs main in a child, else the tests, failing on any goroutine they leave
-// running.
+// TestMain runs main in a child, which exits there and runs no test, else the tests,
+// failing on any goroutine they leave running.
 func TestMain(m *testing.M) {
 	if os.Getenv(runMainEnv) != "" {
 		main()
-		return
+		panic("main returned, want an exit")
 	}
 	goleak.VerifyTestMain(m)
 }
 
-// recordsOf returns the JSON records of text whose message is msg, each decoded into a
-// map; a line that is not a JSON object is skipped.
-func recordsOf(text, msg string) []map[string]any {
-	var out []map[string]any
-	for line := range strings.Lines(text) {
-		var rec map[string]any
-		if json.Unmarshal([]byte(line), &rec) == nil && rec["msg"] == msg {
-			out = append(out, rec)
-		}
+// awaitBound bounds each wait of a test for the bridge.
+const awaitBound = 10 * time.Second
+
+// refusedAddress is a listen address that nothing listens on, port 1 being privileged,
+// and probeFailed the record of its probe.
+const (
+	refusedAddress = ":1"
+	probeFailed    = `{"level":"ERROR","msg":"health probe failed","address":"127.0.0.1:1",` +
+		`"error":"dial tcp 127.0.0.1:1: connect: connection refused"}` + "\n"
+)
+
+// listen returns a listener on address, closed once t ends.
+func listen(t *testing.T, address string) net.Listener {
+	t.Helper()
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp", address)
+	if err != nil {
+		t.Fatalf("Listen(%s) = %v, want nil", address, err)
 	}
-	return out
+	t.Cleanup(func() {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("close the listener = %v, want nil", err)
+		}
+	})
+	return ln
 }
 
-// refusedAddress refuses every connection: port 1 is privileged, and no test binds it.
-const refusedAddress = "127.0.0.1:1"
+// recordTime matches the time that leads each record of a text.
+var recordTime = regexp.MustCompile(`(?m)^\{"time":"[^"]*",`)
 
-func closeListener(t *testing.T, ln net.Listener) {
+// untimed returns text with each record that starts a line without its time.
+func untimed(text string) string { return recordTime.ReplaceAllString(text, "{") }
+
+// markKey is the key of the mark that the contexts of markedLogger carry.
+type markKey struct{}
+
+// markedHandler writes the records whose context carries the mark, and no other.
+type markedHandler struct{ slog.Handler }
+
+func (h markedHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return ctx.Value(markKey{}) != nil && h.Handler.Enabled(ctx, level)
+}
+
+// markedLogger returns a context of t that carries a mark, and a logger of the command
+// that writes to w only the records given that context or one derived from it.
+func markedLogger(t *testing.T, w io.Writer) (context.Context, *slog.Logger) {
 	t.Helper()
-	if err := ln.Close(); err != nil {
-		t.Errorf("close the listener = %v, want nil", err)
-	}
+	log := slog.New(markedHandler{newLogger(w, slog.LevelInfo).Handler()})
+	return context.WithValue(t.Context(), markKey{}, true), log
 }

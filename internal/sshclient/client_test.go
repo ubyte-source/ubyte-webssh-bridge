@@ -4,15 +4,16 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/rsa"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -34,7 +35,7 @@ func rsaBlob(bits int) []byte {
 	return ssh.Marshal(rsaKey{Type: ssh.KeyAlgoRSA, E: big.NewInt(65537), N: n})
 }
 
-// acceptKey makes d accept user01 with the key of blob.
+// acceptKey makes d accept testUser with the key of blob.
 func (d *device) acceptKey(blob []byte) {
 	d.config.PublicKeyCallback = func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 		if meta.User() == testUser && slices.Equal(key.Marshal(), blob) {
@@ -57,6 +58,8 @@ func TestParseKeyAccepts(t *testing.T) {
 	}
 }
 
+// TestParseKeyRefuses refuses what is no key of the page: the error gives x/crypto's
+// reason or the type of the key, and no byte of the blob.
 func TestParseKeyRefuses(t *testing.T) {
 	dsa := ssh.Marshal(struct {
 		Type       string
@@ -71,120 +74,176 @@ func TestParseKeyRefuses(t *testing.T) {
 		Key         []byte
 		Application string
 	}{"sk-ssh-ed25519@openssh.com", edKey[ed25519.SeedSize:], "ssh:"})
+	_, short := ssh.ParsePublicKey(nil)
 	cases := []struct {
-		name string
-		blob []byte
+		name  string
+		blob  []byte
+		wraps error
 	}{
-		{"a DSA blob", dsa},
-		{"an RSA 768 key", rsaBlob(768)},
-		{"an RSA 1023 key", rsaBlob(1023)},
-		{"an RSA 16385 key", rsaBlob(16385)},
-		{"a security key", security},
-		{"garbage", []byte("user01")},
-		{"an empty blob", []byte{}},
+		{"a DSA blob", dsa, ErrInvalidKey},
+		{"an RSA 768 key", rsaBlob(768), ErrInvalidKey},
+		{"an RSA 1023 key", rsaBlob(1023), ErrInvalidKey},
+		{"an RSA 16385 key", rsaBlob(16385), ErrInvalidKey},
+		{"a security key", security, ErrInvalidKey},
+		{"garbage", []byte("user01"), short},
+		{"an empty blob", []byte{}, short},
 	}
 	for _, c := range cases {
-		if _, err := parseKey(c.blob); !errors.Is(err, ErrInvalidKey) {
-			t.Errorf("parseKey(%s) error = %v, want ErrInvalidKey", c.name, err)
+		key, parseErr := ssh.ParsePublicKey(c.blob)
+		want := fmt.Sprintf("sshclient: invalid public key: %v", parseErr)
+		if parseErr == nil {
+			want = "sshclient: invalid public key: a " + key.Type() + " key"
 		}
-	}
-}
-
-// TestParseKeyWrapsTheParseError refuses a blob x/crypto cannot parse: the refusal
-// wraps x/crypto's error.
-func TestParseKeyWrapsTheParseError(t *testing.T) {
-	blob := []byte("user01")
-	_, parseErr := ssh.ParsePublicKey(blob)
-	if _, err := parseKey(blob); parseErr == nil || !errors.Is(err, ErrInvalidKey) || !errors.Is(err, parseErr) {
-		t.Errorf("parseKey error = %v, want ErrInvalidKey wrapping %v", err, parseErr)
+		_, err := parseKey(c.blob)
+		if !errors.Is(err, ErrInvalidKey) || !errors.Is(err, c.wraps) || err.Error() != want {
+			t.Errorf("parseKey(%s) error = %v, want %s wrapping %v", c.name, err, want, c.wraps)
+		}
 	}
 }
 
 func TestDialInvalidKeyBeforeDial(t *testing.T) {
 	login := protocol.Login{User: testUser, Key: []byte("user01")}
-	_, err := Dial(t.Context(), sshConfig(), "127.0.0.1:1", login, newTestPage(t, nil))
+	_, err := Dial(t.Context(), sshConfig(), refusedAddress, login, newTestPage(t, nil))
 	if !errors.Is(err, ErrInvalidKey) {
 		t.Fatalf("Dial error = %v, want ErrInvalidKey", err)
 	}
 }
 
-// TestDialPassword logs in with a password to a device that takes keys too.
+// waitedContext is a context without an end: waits counts what still waits for one.
+type waitedContext struct {
+	done  chan struct{}
+	waits atomic.Int32
+}
+
+func (*waitedContext) Deadline() (deadline time.Time, ok bool) { return time.Time{}, false }
+
+func (w *waitedContext) Done() <-chan struct{} { return w.done }
+
+func (*waitedContext) Err() error { return nil }
+
+func (*waitedContext) Value(any) any { return nil }
+
+// AfterFunc counts a function package context runs at the end, until it is stopped.
+func (w *waitedContext) AfterFunc(func()) func() bool {
+	w.waits.Add(1)
+	return func() bool {
+		w.waits.Add(-1)
+		return true
+	}
+}
+
+// keepAlive returns the TCP keep-alive option of the connection of c.
+func keepAlive(t *testing.T, c *Client) int {
+	t.Helper()
+	conn, ok := c.conn.Conn.(*net.TCPConn)
+	if !ok {
+		t.Fatal("the connection is no TCPConn")
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value int
+	var getErr error
+	read := func(fd uintptr) {
+		value, getErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE)
+	}
+	if err := errors.Join(raw.Control(read), getErr); err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+// TestDialPassword logs in to a device by its name, with the password the page answers
+// and with the typed one: the prompt gives that name, the connection keeps TCP alive,
+// the login has its own timeout, and nothing is left waiting for the end of ctx.
 func TestDialPassword(t *testing.T) {
 	d := newDevice(t)
-	d.acceptKey(publicBlob(t, newKey(t, "ed25519")))
-	d.run = d.exitWith(0)
-	target := d.listen(t)
-	c, err := Dial(t.Context(), sshConfig(), target, *passwordLogin(), newTestPage(t, nil))
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
+	d.run = func(ssh.Channel) {}
+	target := strings.Replace(d.listen(t), "127.0.0.1", "localhost", 1)
+	page := newTestPage(t, nil, []string{testPassword})
+	for _, login := range []protocol.Login{{User: testUser}, *passwordLogin()} {
+		ctx := &waitedContext{done: make(chan struct{})}
+		c, err := Dial(ctx, sshConfig(), target, login, page)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		t.Cleanup(func() { d.note(c.Close()) })
+		if got := c.Method(); got != methodPassword {
+			t.Errorf("Method() = %q, want %q", got, methodPassword)
+		}
+		if keepAlive(t, c) == 0 {
+			t.Error("TCP keep-alive is off, want it on")
+		}
+		if left := time.Until(c.deadline); left <= sshConfig().ConnectTimeout {
+			t.Errorf("the login ends in %v, want %v from the connection", left, sshConfig().LoginTimeout)
+		}
+		shell, err := c.Open(ctx, protocol.Size{Cols: 80, Rows: 24}, io.Discard)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := shell.Write(ctx, []byte("ls\r")); err != nil || ctx.waits.Load() != 0 {
+			t.Errorf("Write = %v, %d left waiting for the end of ctx, want nil and none", err, ctx.waits.Load())
+		}
+		if err := errors.Join(c.Close(), c.Close()); err != nil {
+			t.Errorf("Close twice: %v", err)
+		}
 	}
-	if got := c.Method(); got != methodPassword {
-		t.Errorf("Method() = %q, want %q", got, methodPassword)
-	}
-	if err := c.Close(); err != nil {
-		t.Errorf("Close: %v", err)
-	}
+	checkChallenges(t, page, prompt(testUser+"@localhost's password: ", false, testPassword))
 }
 
 // refusedAddress refuses every connection: port 1 is privileged, and no test binds it.
 const refusedAddress = "127.0.0.1:1"
 
+// TestDialUnreachable dials an address of each IP version that refuses, then one past
+// the connect timeout.
 func TestDialUnreachable(t *testing.T) {
-	_, err := Dial(t.Context(), sshConfig(), refusedAddress, *passwordLogin(), newTestPage(t, nil))
-	var refused *net.OpError
-	if !errors.Is(err, ErrUnreachable) || !errors.As(err, &refused) {
-		t.Fatalf("Dial error = %v, want ErrUnreachable wrapping the dial's error", err)
+	for _, target := range []string{refusedAddress, "[::1]:1"} {
+		_, err := Dial(t.Context(), sshConfig(), target, *passwordLogin(), newTestPage(t, nil))
+		var refused *os.SyscallError
+		if !errors.Is(err, ErrUnreachable) || !errors.As(err, &refused) {
+			t.Errorf("Dial(%s) error = %v, want ErrUnreachable wrapping the system's", target, err)
+		}
+	}
+	cfg := sshConfig()
+	cfg.ConnectTimeout = time.Nanosecond
+	_, err := Dial(t.Context(), cfg, refusedAddress, *passwordLogin(), newTestPage(t, nil))
+	if !errors.Is(err, ErrUnreachable) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Dial past the connect timeout error = %v, want ErrUnreachable by the deadline", err)
 	}
 }
 
-// TestDialCanceledContext dials a listening device under a context that ended: Dial
-// returns the cause and connects nothing.
+// TestDialCanceledContext dials a device under a context that ended: the dial returns
+// the cause, and no login begins.
 func TestDialCanceledContext(t *testing.T) {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, ok := ln.(*net.TCPListener)
-	if !ok {
-		t.Fatal("the listener is no TCPListener")
-	}
+	target := newDevice(t).listen(t)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cancel(errPageGone)
-	_, err = Dial(ctx, sshConfig(), ln.Addr().String(), *passwordLogin(), newTestPage(t, nil))
-	if !errors.Is(err, errPageGone) {
-		t.Errorf("Dial error = %v, want the cause", err)
-	}
-	if err := listener.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if conn, err := listener.Accept(); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("Accept = %v, %v, want no connection", conn, err)
-	}
-	if err := ln.Close(); err != nil {
-		t.Errorf("listener: %v", err)
+	_, err := Dial(ctx, sshConfig(), target, *passwordLogin(), newTestPage(t, nil))
+	if want := "dial " + target + ": page gone"; !errors.Is(err, errPageGone) || err.Error() != want {
+		t.Errorf("Dial error = %v, want %s", err, want)
 	}
 }
 
-// TestDialEndedDuringLogin ends ctx while the page signs: the login ends with the cause
-// at once, before the login timeout.
+// TestDialEndedDuringLogin ends ctx while the page signs: the login ends with the end
+// of ctx at once, before the login timeout.
 func TestDialEndedDuringLogin(t *testing.T) {
 	d := newDevice(t)
 	key := newKey(t, "ed25519")
 	login := protocol.Login{User: testUser, Key: publicBlob(t, key)}
 	d.acceptKey(login.Key)
 	target := d.listen(t)
-	ctx, cancel := context.WithCancelCause(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
 	page := newTestPage(t, key)
 	page.sign = func(context.Context, []byte, uint32) ([]byte, error) {
-		cancel(errPageGone)
+		cancel()
 		return nil, errPageGone
 	}
 	cfg := sshConfig()
 	cfg.LoginTimeout = time.Second
 	_, err := Dial(ctx, cfg, target, login, page)
-	if !errors.Is(err, errPageGone) || errors.Is(err, ErrLoginTimeout) {
-		t.Fatalf("Dial error = %v, want the cause", err)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrLoginTimeout) {
+		t.Fatalf("Dial error = %v, want context.Canceled", err)
 	}
 }
 
@@ -238,6 +297,24 @@ func TestLogInNoCommonAlgorithm(t *testing.T) {
 	}
 }
 
+// sha1HostKey returns a generated RSA host key that signs with ssh-rsa alone.
+func sha1HostKey(t *testing.T) ssh.Signer {
+	t.Helper()
+	signer, err := ssh.NewSignerFromKey(newKey(t, "rsa"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	algorithmSigner, ok := signer.(ssh.AlgorithmSigner)
+	if !ok {
+		t.Fatal("the RSA signer takes no algorithm")
+	}
+	only, err := ssh.NewSignerWithAlgorithms(algorithmSigner, []string{ssh.KeyAlgoRSA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return only
+}
+
 func TestLogInInsecureAlgorithms(t *testing.T) {
 	cases := []struct {
 		name string
@@ -258,6 +335,10 @@ func TestLogInInsecureAlgorithms(t *testing.T) {
 		{"hmac-sha1-96", func(c *ssh.ServerConfig) {
 			c.Ciphers, c.MACs = []string{"aes128-ctr"}, []string{"hmac-sha1-96"}
 		}},
+		{"ssh-rsa", func(c *ssh.ServerConfig) {
+			*c = ssh.ServerConfig{PasswordCallback: c.PasswordCallback}
+			c.AddHostKey(sha1HostKey(t))
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -275,20 +356,11 @@ func TestLogInInsecureAlgorithms(t *testing.T) {
 }
 
 // TestLogInPrefersTheSecureAlgorithms logs in to a device that names an insecure key
-// exchange, cipher and MAC first and also signs with ssh-rsa: the login takes the
-// secure ones.
+// exchange, cipher and MAC first and has an ssh-rsa host key beside its Ed25519 one:
+// the login takes the secure ones.
 func TestLogInPrefersTheSecureAlgorithms(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := ssh.NewSignerFromKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
 	d := newDevice(t)
-	d.config = &ssh.ServerConfig{PasswordCallback: d.config.PasswordCallback}
-	d.config.AddHostKey(signer)
+	d.config.AddHostKey(sha1HostKey(t))
 	d.config.KeyExchanges = []string{ssh.InsecureKeyExchangeDH1SHA1, ssh.KeyExchangeCurve25519}
 	d.config.Ciphers = []string{ssh.InsecureCipherAES128CBC, ssh.CipherAES128CTR}
 	d.config.MACs = []string{ssh.InsecureHMACSHA196, ssh.HMACSHA256}
@@ -302,38 +374,9 @@ func TestLogInPrefersTheSecureAlgorithms(t *testing.T) {
 	}
 	got := conn.Algorithms()
 	names := []string{got.KeyExchange, got.HostKey, got.Write.Cipher, got.Write.MAC}
-	want := []string{ssh.KeyExchangeCurve25519, ssh.KeyAlgoRSASHA256, ssh.CipherAES128CTR, ssh.HMACSHA256}
+	want := []string{ssh.KeyExchangeCurve25519, ssh.KeyAlgoED25519, ssh.CipherAES128CTR, ssh.HMACSHA256}
 	if !slices.Equal(names, want) {
 		t.Errorf("algorithms = %q, want %q", names, want)
-	}
-}
-
-func TestLogInSSHRSAHostKey(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := ssh.NewSignerFromKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	algorithmSigner, ok := signer.(ssh.AlgorithmSigner)
-	if !ok {
-		t.Fatal("the RSA signer takes no algorithm")
-	}
-	only, err := ssh.NewSignerWithAlgorithms(algorithmSigner, []string{ssh.KeyAlgoRSA})
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := newDevice(t)
-	d.config = &ssh.ServerConfig{PasswordCallback: d.config.PasswordCallback}
-	d.config.AddHostKey(only)
-	page := newTestPage(t, nil)
-	if _, err := logInPipe(t, d, passwordLogin(), page); err != nil {
-		t.Fatalf("logIn: %v", err)
-	}
-	if want := []string{"ssh-rsa " + ssh.FingerprintSHA256(signer.PublicKey())}; !slices.Equal(page.hostKeys, want) {
-		t.Errorf("host keys = %q, want %q", page.hostKeys, want)
 	}
 }
 
@@ -402,21 +445,25 @@ func TestLogInHostKeyChangedDuringLogin(t *testing.T) {
 	}
 }
 
+// TestHostKeysCheck checks a host key first, bare or certified: the page gets the key
+// once, the same passes again, and another, bare or certified, is refused.
 func TestHostKeysCheck(t *testing.T) {
-	page := newTestPage(t, nil)
-	keys := &hostKeys{page: page}
-	first, second := newHostKey(t).PublicKey(), newHostKey(t).PublicKey()
-	if err := keys.check("", nil, first); err != nil {
-		t.Fatalf("first check: %v", err)
-	}
-	if err := keys.check("", nil, first); err != nil {
-		t.Fatalf("same key: %v", err)
-	}
-	if err := keys.check("", nil, second); !errors.Is(err, errHostKeyChanged) || !keys.changed.Load() {
-		t.Fatalf("another key: %v, want errHostKeyChanged", err)
-	}
-	if len(page.hostKeys) != 1 {
-		t.Errorf("host keys = %q, want one", page.hostKeys)
+	first, other := newHostKey(t).PublicKey(), newHostKey(t).PublicKey()
+	certified := func(key ssh.PublicKey) ssh.PublicKey { return &ssh.Certificate{Key: key, SignatureKey: first} }
+	for _, pinned := range []ssh.PublicKey{first, certified(first)} {
+		for _, changed := range []ssh.PublicKey{other, certified(other)} {
+			page := newTestPage(t, nil)
+			keys := &hostKeys{page: page}
+			if err := errors.Join(keys.check("", nil, pinned), keys.check("", nil, pinned)); err != nil {
+				t.Errorf("check of a %s twice: %v", pinned.Type(), err)
+			}
+			if err := keys.check("", nil, changed); !errors.Is(err, errHostKeyChanged) || !keys.changed.Load() {
+				t.Errorf("check of a %s after a %s: %v, want errHostKeyChanged", changed.Type(), pinned.Type(), err)
+			}
+			if want := []string{"ssh-ed25519 " + ssh.FingerprintSHA256(first)}; !slices.Equal(page.hostKeys, want) {
+				t.Errorf("host keys = %q, want %q", page.hostKeys, want)
+			}
+		}
 	}
 }
 
@@ -453,13 +500,11 @@ func TestLogInTimeout(t *testing.T) {
 		{"a keyboard-interactive round never answered", func(d *device, _ *protocol.Login, _ *testPage) {
 			d.interactive(prompt("Code: ", true, "123456"))
 		}},
-		{"a banner never shown", func(d *device, _ *protocol.Login, page *testPage) {
+		{"a banner never shown", func(d *device, _ *protocol.Login, _ *testPage) {
 			d.config.BannerCallback = func(ssh.ConnMetadata) string { return "Authorized use only.\r\n" }
-			page.bannerWaits = true
 		}},
-		{"a notice never shown", func(d *device, _ *protocol.Login, page *testPage) {
+		{"a notice never shown", func(d *device, _ *protocol.Login, _ *testPage) {
 			d.interactive(round{name: "Notice"}, prompt("Code: ", true, "123456"))
-			page.bannerWaits = true
 		}},
 	}
 	for _, c := range cases {
@@ -468,6 +513,7 @@ func TestLogInTimeout(t *testing.T) {
 				d := newDevice(t)
 				login := &protocol.Login{User: testUser}
 				page := newTestPage(t, nil)
+				page.waits = true
 				c.set(d, login, page)
 				start := time.Now()
 				_, err := logInPipe(t, d, login, page)
@@ -482,13 +528,16 @@ func TestLogInTimeout(t *testing.T) {
 	}
 }
 
+// TestLogInCanceledContext ends ctx while the page signs, and the page answers no
+// challenge after that: the login ends with the end of ctx at once.
 func TestLogInCanceledContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newDevice(t)
-		ctx, cancel := context.WithCancelCause(t.Context())
+		ctx, cancel := context.WithCancel(t.Context())
 		page := newTestPage(t, nil)
+		page.waits = true
 		page.sign = func(context.Context, []byte, uint32) ([]byte, error) {
-			cancel(errPageGone)
+			cancel()
 			return nil, errPageGone
 		}
 		key := newKey(t, "ed25519")
@@ -502,10 +551,9 @@ func TestLogInCanceledContext(t *testing.T) {
 		d.serve(server)
 		start := time.Now()
 		_, err = logIn(ctx, client, sshConfig().LoginTimeout, testTarget, login, parsed, page)
-		if !errors.Is(err, errPageGone) || errors.Is(err, ErrLoginTimeout) || time.Since(start) != 0 {
-			t.Errorf("logIn error = %v after %v, want the cause at once", err, time.Since(start))
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrLoginTimeout) || time.Since(start) != 0 {
+			t.Errorf("logIn error = %v after %v, want context.Canceled at once", err, time.Since(start))
 		}
-		d.stop()
 	})
 }
 
@@ -553,19 +601,23 @@ func TestClientOpenRefused(t *testing.T) {
 }
 
 // TestClientOpenTimesOut opens the shell of a device that never answers the PTY or the
-// shell request: the login's deadline, counted from the start of the login, ends it.
+// shell request, after a login of half its timeout: the login's deadline, counted from
+// its start, ends it.
 func TestClientOpenTimesOut(t *testing.T) {
 	for _, ignored := range []string{"pty-req", "shell"} {
 		t.Run(ignored, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				d := newDevice(t)
 				d.ignore = []string{ignored}
+				d.config.BannerCallback = func(ssh.ConnMetadata) string {
+					time.Sleep(sshConfig().LoginTimeout / 2)
+					return ""
+				}
 				start := time.Now()
 				c, err := logInPipe(t, d, passwordLogin(), newTestPage(t, nil))
 				if err != nil {
 					t.Fatalf("logIn: %v", err)
 				}
-				time.Sleep(time.Minute)
 				_, err = c.Open(t.Context(), protocol.Size{Cols: 80, Rows: 24}, io.Discard)
 				if !errors.Is(err, ErrLoginTimeout) || !errors.Is(err, io.EOF) {
 					t.Errorf("Open error = %v, want ErrLoginTimeout wrapping the request's end", err)
@@ -578,27 +630,36 @@ func TestClientOpenTimesOut(t *testing.T) {
 	}
 }
 
-// TestClientOpenEndedByContext ends ctx while the device keeps the PTY request
-// unanswered: Open returns the cause at once.
+// TestClientOpenEndedByContext ends ctx while the device keeps the shell request
+// unanswered, and with its answer coming as the connection closes: Open returns the
+// cause at once.
 func TestClientOpenEndedByContext(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		d := newDevice(t)
-		d.ignore = []string{"pty-req"}
-		c, err := logInPipe(t, d, passwordLogin(), newTestPage(t, nil))
-		if err != nil {
-			t.Fatalf("logIn: %v", err)
-		}
-		ctx, cancel := context.WithCancelCause(t.Context())
-		time.AfterFunc(time.Second, func() { cancel(errPageGone) })
-		start := time.Now()
-		_, err = c.Open(ctx, protocol.Size{Cols: 80, Rows: 24}, io.Discard)
-		if !errors.Is(err, errPageGone) || errors.Is(err, ErrShellRefused) || errors.Is(err, ErrLoginTimeout) {
-			t.Errorf("Open error = %v, want the cause", err)
-		}
-		if got := time.Since(start); got != time.Second {
-			t.Errorf("Open returned after %v, want 1s", got)
-		}
-	})
+	for _, answered := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			d := newDevice(t)
+			d.ignore = []string{"shell"}
+			c, err := logInPipe(t, d, passwordLogin(), newTestPage(t, nil))
+			if err != nil {
+				t.Fatalf("logIn: %v", err)
+			}
+			if answered {
+				pipeOf(t, c).end.closing = func() {
+					d.note((<-d.ignored).Reply(true, nil))
+					synctest.Wait()
+				}
+			}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			time.AfterFunc(time.Second, func() { cancel(errPageGone) })
+			start := time.Now()
+			_, err = c.Open(ctx, protocol.Size{Cols: 80, Rows: 24}, io.Discard)
+			if !errors.Is(err, errPageGone) || errors.Is(err, ErrShellRefused) || errors.Is(err, ErrLoginTimeout) {
+				t.Errorf("Open error = %v, want the cause", err)
+			}
+			if got := time.Since(start); got != time.Second {
+				t.Errorf("Open returned after %v, want 1s", got)
+			}
+		})
+	}
 }
 
 // TestCause classes the end of a login in order: the end of ctx, the login timeout, a
@@ -635,20 +696,30 @@ func TestCause(t *testing.T) {
 	}
 }
 
-func TestHostOf(t *testing.T) {
-	for target, want := range map[string]string{
-		"192.0.2.10:22": "192.0.2.10", "[2001:db8::10]:22": "2001:db8::10", "device01:2222": "device01",
-	} {
-		if got := hostOf(target); got != want {
-			t.Errorf("hostOf(%q) = %q, want %q", target, got, want)
-		}
-	}
+// chunks takes each write as a string, from any goroutine.
+type chunks chan string
+
+func (c chunks) Write(p []byte) (int, error) {
+	c <- string(p)
+	return len(p), nil
 }
 
+// TestClientOpenRequestsXterm opens the shell of a device that writes on its output and
+// on its error stream: the PTY is an xterm of the size, with echo and UTF-8 at 38400
+// baud, and both streams reach the writer.
 func TestClientOpenRequestsXterm(t *testing.T) {
 	d := newDevice(t)
-	d.run = d.exitWith(0)
-	openShell(t, d)
+	d.run = func(ch ssh.Channel) {
+		for _, stream := range []io.Writer{ch, ch.Stderr()} {
+			_, err := io.WriteString(stream, "output")
+			d.note(err)
+		}
+		d.exitWith(0)(ch)
+	}
+	out := make(chunks, 2)
+	if _, err := openShell(t, d, out).Wait(); err != nil || len(out) != 2 || <-out+<-out != "outputoutput" {
+		t.Errorf("Wait = %v, want nil after the output of both streams", err)
+	}
 	var pty struct {
 		Term             string
 		Cols, Rows, W, H uint32
@@ -657,27 +728,13 @@ func TestClientOpenRequestsXterm(t *testing.T) {
 	if err := ssh.Unmarshal(d.waitFor("pty-req"), &pty); err != nil {
 		t.Fatal(err)
 	}
-	if pty.Term != "xterm" || pty.Cols != 80 || pty.Rows != 24 {
-		t.Errorf("pty-req = %+v, want xterm 80x24", pty)
+	modes := map[byte]uint32{}
+	for list := []byte(pty.Modes); len(list) > 4; list = list[5:] {
+		modes[list[0]] = binary.BigEndian.Uint32(list[1:])
 	}
-	for _, mode := range []byte{ssh.TTY_OP_ISPEED, ssh.TTY_OP_OSPEED} {
-		if want := string(binary.BigEndian.AppendUint32([]byte{mode}, 38400)); !strings.Contains(pty.Modes, want) {
-			t.Errorf("modes = %q, want %q: 38400 baud", pty.Modes, want)
-		}
-	}
-}
-
-func TestClientClose(t *testing.T) {
-	d := newDevice(t)
-	target := d.listen(t)
-	c, err := Dial(t.Context(), sshConfig(), target, *passwordLogin(), newTestPage(t, nil))
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	for range 2 {
-		if err := c.Close(); err != nil {
-			t.Errorf("Close: %v", err)
-		}
+	got := fmt.Sprintf("%s %dx%d %v", pty.Term, pty.Cols, pty.Rows, modes)
+	if want := "xterm 80x24 map[42:1 53:1 128:38400 129:38400]"; got != want {
+		t.Errorf("pty-req = %s, want %s", got, want)
 	}
 }
 

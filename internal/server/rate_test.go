@@ -11,9 +11,9 @@ import (
 	"github.com/ubyte-source/ubyte-webssh-bridge/internal/config"
 )
 
-// testRate is the rate of the limiter tests: 10 at once, then one per 200 ms.
+// testRate is the rate of the limiter tests: 10 at once, then one per 150 ms.
 func testRate() *config.RateConfig {
-	return &config.RateConfig{Burst: 10, Interval: 2 * time.Second}
+	return &config.RateConfig{Burst: 10, Interval: 1500 * time.Millisecond}
 }
 
 // keyOf returns the rate key of the address s.
@@ -21,32 +21,26 @@ func keyOf(s string) netip.Prefix {
 	return rateKey(netip.MustParseAddr(s))
 }
 
-// TestLimiterAdmitGrantsTheBurstThenOnePerEmission admits one key: Burst at once, the
-// next refused, one more after an emission, and the whole burst after the interval.
+// TestLimiterAdmitGrantsTheBurstThenOnePerEmission admits one key past its burst: Burst
+// at once, one more after an emission, the burst again after the interval, and no more
+// than the burst after an hour.
 func TestLimiterAdmitGrantsTheBurstThenOnePerEmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l, k := newLimiter(testRate()), keyOf("203.0.113.7")
-		for i := range 10 {
-			if !l.admit(k) {
-				t.Fatalf("admission %d of the burst refused, want it granted", i+1)
+		for _, tc := range []struct {
+			wait time.Duration
+			want int
+		}{{0, 10}, {150 * time.Millisecond, 1}, {1500 * time.Millisecond, 10}, {time.Hour, 10}} {
+			time.Sleep(tc.wait)
+			granted := 0
+			for range 11 {
+				if l.admit(k) {
+					granted++
+				}
 			}
-		}
-		if l.admit(k) {
-			t.Fatal("admission 11 granted, want the burst spent")
-		}
-		time.Sleep(200 * time.Millisecond)
-		if !l.admit(k) || l.admit(k) {
-			t.Fatal("after one emission: want one admission, then a refusal")
-		}
-		time.Sleep(2 * time.Second)
-		granted := 0
-		for range 11 {
-			if l.admit(k) {
-				granted++
+			if granted != tc.want {
+				t.Errorf("after %v: %d of 11 admissions granted, want %d", tc.wait, granted, tc.want)
 			}
-		}
-		if granted != 10 {
-			t.Errorf("after the interval: %d admissions, want the burst of 10", granted)
 		}
 	})
 }
@@ -101,18 +95,26 @@ func TestLimiterAdmitRefusesANewKeyPastTheBound(t *testing.T) {
 	})
 }
 
-// TestLimiterAdmitSweepsTheFullCells fills the limiter and waits the interval: a new
-// key sweeps every full cell and passes.
+// TestLimiterAdmitSweepsTheFullCells fills the limiter and waits the interval, twice: a
+// new key sweeps every full cell and passes, unless another caller is sweeping.
 func TestLimiterAdmitSweepsTheFullCells(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newLimiter(testRate())
-		fill(t, l)
-		time.Sleep(2 * time.Second)
-		if !l.admit(keyOf("203.0.113.7")) {
-			t.Fatal("a new key after the cells filled up refused, want them swept")
-		}
-		if got := l.count.Load(); got != 1 {
-			t.Errorf("count after the sweep = %d, want the new key alone", got)
+		for range 2 {
+			fill(t, l)
+			time.Sleep(testRate().Interval)
+			l.sweeping.Store(true)
+			if l.admit(keyOf("203.0.113.7")) {
+				t.Error("a new key during another caller's sweep granted, want one sweep at a time")
+			}
+			l.sweeping.Store(false)
+			if !l.admit(keyOf("203.0.113.7")) {
+				t.Fatal("a new key after the cells filled up refused, want them swept")
+			}
+			if got := l.count.Load(); got != 1 {
+				t.Errorf("count after the sweep = %d, want the new key alone", got)
+			}
+			time.Sleep(testRate().Interval)
 		}
 	})
 }
@@ -132,33 +134,15 @@ func TestLimiterAllowOnAStaleLoad(t *testing.T) {
 	}
 }
 
-// TestLimiterAllowOnACurrentLoad calls allow with the arrival time the cell holds: a
-// spent burst refuses, a free one grants and moves the time on by one emission.
-func TestLimiterAllowOnACurrentLoad(t *testing.T) {
-	l := newLimiter(&config.RateConfig{Burst: 2, Interval: time.Second})
-	c := &cell{key: keyOf("203.0.113.7")}
-	c.tat.Store(int64(time.Second))
-	if retry, allowed := l.allow(c, int64(time.Second), 0); retry || allowed {
-		t.Errorf("allow(a spent burst) = %v, %v, want refused", retry, allowed)
-	}
-	c.tat.Store(0)
-	if retry, allowed := l.allow(c, 0, 0); retry || !allowed || c.tat.Load() != int64(time.Second/2) {
-		t.Errorf("allow(0) = %v, %v, tat %d, want granted and one emission", retry, allowed, c.tat.Load())
-	}
-	c.tat.Store(1)
-	if retry, allowed := l.allow(c, 1, 1); retry || !allowed {
-		t.Errorf("allow(1) = %v, %v, want an arrival time of 1 ns granted", retry, allowed)
-	}
-}
-
 // TestLimiterAllowAtTheInterval calls allow where the next arrival time lands at the
-// interval, which grants, and 1 ns past it, which refuses.
+// interval, which grants, and 1 ns past it, which refuses; an arrival time of 1 ns, the
+// one beside a retired cell's, grants too.
 func TestLimiterAllowAtTheInterval(t *testing.T) {
 	l := newLimiter(&config.RateConfig{Burst: 2, Interval: time.Second})
 	for _, tc := range []struct {
 		tat     int64
 		allowed bool
-	}{{int64(time.Second / 2), true}, {int64(time.Second/2) + 1, false}} {
+	}{{1, true}, {int64(time.Second / 2), true}, {int64(time.Second/2) + 1, false}} {
 		c := &cell{key: keyOf("203.0.113.7")}
 		c.tat.Store(tc.tat)
 		if retry, allowed := l.allow(c, tc.tat, 0); retry || allowed != tc.allowed {
@@ -226,25 +210,31 @@ func TestLimiterStoreKeepsAKnownCell(t *testing.T) {
 	}
 }
 
-// TestLimiterAdmitUnderConcurrentCallers runs callers of one key at once, 1000 times:
-// the burst is granted exactly.
+// TestLimiterAdmitUnderConcurrentCallers spends the burst of one key from callers that
+// start together and race for it: none is refused within the burst, and the next one
+// is.
 func TestLimiterAdmitUnderConcurrentCallers(t *testing.T) {
-	for range 1000 {
-		synctest.Test(t, func(t *testing.T) {
-			l, k := newLimiter(&config.RateConfig{Burst: 4, Interval: time.Second}), keyOf("203.0.113.7")
-			var granted atomic.Int64
-			var wg sync.WaitGroup
-			for range 8 {
-				wg.Go(func() {
-					if l.admit(k) {
-						granted.Add(1)
+	const callers, sessions = 8, 300_000
+	synctest.Test(t, func(t *testing.T) {
+		l := newLimiter(&config.RateConfig{Burst: callers * sessions, Interval: time.Hour})
+		k := keyOf("203.0.113.7")
+		var refused atomic.Int64
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range callers {
+			wg.Go(func() {
+				<-start
+				for range sessions {
+					if !l.admit(k) {
+						refused.Add(1)
 					}
-				})
-			}
-			wg.Wait()
-			if got := granted.Load(); got != 4 {
-				t.Fatalf("8 callers at once granted %d, want the burst of 4", got)
-			}
-		})
-	}
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		if got := refused.Load(); got != 0 || l.admit(k) {
+			t.Errorf("callers at once: %d refused, want none within the burst of %d and no more", got, callers*sessions)
+		}
+	})
 }

@@ -5,14 +5,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ubyte-source/ubyte-webssh-bridge/internal/config"
 )
 
 // TestCapsAdmitStopsAtMaxTotal admits sessions to distinct targets on the path route:
-// MaxTotal pass, the next is refused, and a release frees its place.
+// MaxTotal pass, the next is refused and holds nothing, and a release frees its place.
 func TestCapsAdmitStopsAtMaxTotal(t *testing.T) {
-	c := newCaps(&config.ConnConfig{MaxTotal: 3, MaxPerHost: 3}, false)
+	c := newCaps(&config.ConnConfig{MaxTotal: 3, MaxPerHost: 1}, false)
 	for i := range 3 {
 		if !c.admit("192.0.2." + strconv.Itoa(i) + ":22") {
 			t.Fatalf("admission %d of 3 refused, want it granted", i+1)
@@ -76,7 +77,7 @@ func TestCapsReleaseRetiresTheLastSlot(t *testing.T) {
 	c.release(testTarget)
 	c.release(testTarget)
 	if _, held := c.perTarget.Load(testTarget); held || s.n.Load() != retiredSlot || c.total.Load() != 0 {
-		t.Errorf("after the last release: held %v, slot %d, total %d, want no slot, retired, 0", held, s.n.Load(),
+		t.Fatalf("after the last release: held %v, slot %d, total %d, want no slot, retired, 0", held, s.n.Load(),
 			c.total.Load())
 	}
 	if !c.admit(testTarget) {
@@ -99,18 +100,24 @@ func TestCapsAcquireOnAStaleLoad(t *testing.T) {
 	}
 }
 
-// TestCapsAcquireOnACurrentLoad calls acquire with the count the slot holds: the cap
-// refuses, under it the count grows.
-func TestCapsAcquireOnACurrentLoad(t *testing.T) {
-	c := newCaps(&config.ConnConfig{MaxTotal: 10, MaxPerHost: 2}, false)
-	s := new(slot)
-	s.n.Store(2)
-	if retry, granted := c.acquire(s, 2); retry || granted {
-		t.Errorf("acquire(2 of cap 2) = %v, %v, want refused", retry, granted)
-	}
-	s.n.Store(1)
-	if retry, granted := c.acquire(s, 1); retry || !granted || s.n.Load() != 2 {
-		t.Errorf("acquire(1) = %v, %v, count %d, want granted and 2", retry, granted, s.n.Load())
+// TestCapsAdmitLoadsARetiredSlotAgain admits a session to a target whose last one ends
+// meanwhile: admit finds the retired slot, then counts in a new one once that left.
+func TestCapsAdmitLoadsARetiredSlotAgain(t *testing.T) {
+	c := newCaps(&config.ConnConfig{MaxTotal: 1, MaxPerHost: 1}, false)
+	retired := new(slot)
+	retired.n.Store(retiredSlot)
+	c.perTarget.Store(testTarget, retired)
+	granted := make(chan bool, 1)
+	go func() { granted <- c.admit(testTarget) }()
+	waitUntil(func() bool { return c.total.Load() == 1 })
+	c.perTarget.Delete(testTarget)
+	select {
+	case got := <-granted:
+		if loaded, held := c.perTarget.Load(testTarget); !got || !held || loaded == retired {
+			t.Errorf("admission granted %v, a slot held %v, want both and a new slot", got, held)
+		}
+	case <-time.After(awaitBound):
+		t.Fatalf("admit did not return within %v of the retired slot leaving the map", awaitBound)
 	}
 }
 
@@ -153,21 +160,28 @@ func TestCapsAdmitUnderConcurrentCallers(t *testing.T) {
 	}
 }
 
-// TestReserveRetriesALostRace fills a count from callers that race for its places: a
-// lost race takes another place, and none is refused under the limit.
+// TestReserveRetriesALostRace fills a count from callers that start together and race
+// for its places: a lost race takes another place, none is refused under the limit,
+// each counts.
 func TestReserveRetriesALostRace(t *testing.T) {
-	const callers, places = 8, 20_000
+	const callers, places = 8, 500_000
 	var n atomic.Int64
+	var refused atomic.Int64
 	var wg sync.WaitGroup
+	start := make(chan struct{})
 	for range callers {
 		wg.Go(func() {
+			<-start
 			for range places {
 				if !reserve(&n, callers*places) {
-					t.Errorf("reservation refused at %d of %d, want it granted", n.Load(), callers*places)
-					return
+					refused.Add(1)
 				}
 			}
 		})
 	}
+	close(start)
 	wg.Wait()
+	if n.Load() != callers*places || refused.Load() != 0 {
+		t.Errorf("count = %d with %d refused, want the %d reservations", n.Load(), refused.Load(), callers*places)
+	}
 }

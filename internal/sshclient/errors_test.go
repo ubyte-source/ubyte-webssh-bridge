@@ -1,9 +1,6 @@
 package sshclient
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestErrHostKeyChangedAndSentinelTexts(t *testing.T) {
 	cases := []struct {
@@ -20,7 +17,7 @@ func TestErrHostKeyChangedAndSentinelTexts(t *testing.T) {
 		{errHostKeyChanged, "sshclient: host key changed"},
 	}
 	for _, c := range cases {
-		if got := c.err.Error(); got != c.want || !strings.HasPrefix(got, errPrefix) {
+		if got := c.err.Error(); got != c.want {
 			t.Errorf("error text = %q, want %q", got, c.want)
 		}
 	}

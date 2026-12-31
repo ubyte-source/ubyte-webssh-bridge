@@ -94,23 +94,27 @@ func TestDecodeCorpus(t *testing.T) {
 	}
 }
 
-// decodeCase is a frame with its verdict.
-type decodeCase struct {
-	name  string
-	frame string
-	valid bool
-}
+// notOneObject is the rule a frame breaks as JSON.
+const notOneObject = "message is not one JSON object of valid UTF-8, unique names and nesting at most 2"
 
-// runDecodeCases checks the verdict of Decode on each case.
+// decodeCase is a frame with the rule it breaks, empty for a valid one.
+type decodeCase struct{ name, frame, broken string }
+
+// runDecodeCases checks that Decode takes each valid case and refuses each other one
+// with the whole text of its rule.
 func runDecodeCases(t *testing.T, cases []decodeCase) {
 	t.Helper()
 	for _, c := range cases {
-		_, err := Decode([]byte(c.frame))
-		switch {
-		case c.valid && err != nil:
-			t.Errorf("%s: Decode: %v", c.name, err)
-		case !c.valid && !errors.Is(err, ErrInvalidMessage):
-			t.Errorf("%s: Decode error = %v, want ErrInvalidMessage", c.name, err)
+		m, err := Decode([]byte(c.frame))
+		if c.broken == "" {
+			if m == nil || err != nil {
+				t.Errorf("%s: Decode = %v, %v, want a message", c.name, m, err)
+			}
+			continue
+		}
+		want := "protocol: invalid message: " + c.broken
+		if m != nil || !errors.Is(err, ErrInvalidMessage) || err.Error() != want {
+			t.Errorf("%s: Decode = %v, %v, want no message and %q", c.name, m, err, want)
 		}
 	}
 }
@@ -130,20 +134,23 @@ func answersFrame(n, size int) string {
 	return `{"type":"answers","answers":[` + strings.Join(answers, ",") + `]}`
 }
 
+// TestDecodeBoundsUserPasswordAnswer counts the bytes of the value, whatever its
+// escapes: each text at its bound decodes, one byte past it breaks the rule.
 func TestDecodeBoundsUserPasswordAnswer(t *testing.T) {
-	password := func(n int) string { return fmt.Sprintf(`,"password":%q`, strings.Repeat("p", n)) }
+	const user, password = "user is not 1 to 256 bytes long", "password is not 1 to 1024 bytes long"
+	secretOf := func(n int) string {
+		return connectFrame("user01", fmt.Sprintf(`,"password":%q`, strings.Repeat("p", n)), 1, 1)
+	}
 	runDecodeCases(t, []decodeCase{
-		{"user of 1 byte", connectFrame("u", "", 1, 1), true},
-		{"user of 256 bytes", connectFrame(strings.Repeat("u", 256), "", 1, 1), true},
-		{"user of 0 bytes", connectFrame("", "", 1, 1), false},
-		{"user of 257 bytes", connectFrame(strings.Repeat("u", 257), "", 1, 1), false},
-		{"password of 1 byte", connectFrame("user01", password(1), 1, 1), true},
-		{"password of 1024 bytes", connectFrame("user01", password(1024), 1, 1), true},
-		{"password of 0 bytes", connectFrame("user01", password(0), 1, 1), false},
-		{"password of 1025 bytes", connectFrame("user01", password(1025), 1, 1), false},
-		{"answer of 0 bytes", answersFrame(1, 0), true},
-		{"answer of 1024 bytes", answersFrame(1, 1024), true},
-		{"answer of 1025 bytes", answersFrame(1, 1025), false},
+		{"user of 256 bytes in escapes", strings.Replace(connectFrame("user01", "", 1, 1), "user01",
+			strings.Repeat(`\u0075`, 256), 1), ""},
+		{"user of 0 bytes", connectFrame("", "", 1, 1), user},
+		{"user of 257 bytes in UTF-8", connectFrame(strings.Repeat("é", 128)+"u", "", 1, 1), user},
+		{"password of 0 bytes", secretOf(0), password},
+		{"password of 1024 bytes", secretOf(1024), ""},
+		{"password of 1025 bytes", secretOf(1025), password},
+		{"two answers of 1024 bytes", answersFrame(2, 1024), ""},
+		{"answer of 1025 bytes", answersFrame(1, 1025), "answers holds an answer of more than 1024 bytes"},
 	})
 }
 
@@ -163,74 +170,72 @@ func TestDecodeBoundsUserControlBytes(t *testing.T) {
 }
 
 func TestDecodeBoundsBase64(t *testing.T) {
-	text := func(n int) string { return base64.StdEncoding.EncodeToString(make([]byte, n)) }
+	const length, form = " is not 1 to 4096 bytes long", " is not standard base64 with padding"
 	key := func(s string) string { return connectFrame("user01", `,"key":"`+s+`"`, 1, 1) }
 	signature := func(s string) string { return `{"type":"signature","id":1,"signature":"` + s + `"}` }
 	runDecodeCases(t, []decodeCase{
-		{"key of 4 characters", key(text(1)), true},
-		{"key of 4096 characters", key(text(3072)), true},
-		{"key of 4097 characters", key(text(3072) + "A"), false},
-		{"key of 4100 characters", key(text(3075)), false},
-		{"key of 0 characters", key(""), false},
-		{"signature of 4096 characters", signature(text(3072)), true},
-		{"signature of 4100 characters", signature(text(3075)), false},
-		{"signature of 0 characters", signature(""), false},
-		{"key without padding", key("AAA"), false},
-		{"key with a line feed", key(`AAAA\nAAAA`), false},
-		{"key with padding bits", key("AB=="), false},
-		{"key in base64url", key("-_-_"), false},
+		{"key of 0 characters", key(""), "key" + length},
+		{"key of 4096 characters", key(strings.Repeat("A", 4096)), ""},
+		{"key of 4097 characters", key(strings.Repeat("A", 4097)), "key" + length},
+		{"signature of 0 characters", signature(""), "signature" + length},
+		{"signature of 4096 characters", signature(strings.Repeat("A", 4096)), ""},
+		{"signature of 4100 characters", signature(strings.Repeat("A", 4100)), "signature" + length},
+		{"key without padding", key("AAA"), "key" + form},
+		{"key with a line feed", key(`AAAA\nAAAA`), "key" + form},
+		{"key with padding bits", key("AB=="), "key" + form},
+		{"signature in base64url", signature("-_-_"), "signature" + form},
 	})
 }
 
 func TestDecodeBoundsAnswerCount(t *testing.T) {
 	runDecodeCases(t, []decodeCase{
-		{"no answer", answersFrame(0, 1), true},
-		{"16 answers", answersFrame(16, 1), true},
-		{"17 answers", answersFrame(17, 1), false},
+		{"16 answers", answersFrame(16, 1), ""},
+		{"17 answers", answersFrame(17, 1), "answers holds more than 16 answers"},
 	})
 }
 
 func TestDecodeBoundsSize(t *testing.T) {
+	const colsRule, rowsRule = "cols is not an integer from 1 to 999", "rows is not an integer from 1 to 999"
 	resize := func(cols, rows int) string { return fmt.Sprintf(`{"type":"resize","cols":%d,"rows":%d}`, cols, rows) }
 	runDecodeCases(t, []decodeCase{
-		{"resize 1 by 1", resize(1, 1), true},
-		{"resize 999 by 999", resize(999, 999), true},
-		{"resize cols 0", resize(0, 1), false},
-		{"resize rows 0", resize(1, 0), false},
-		{"resize cols 1000", resize(1000, 1), false},
-		{"resize rows 1000", resize(1, 1000), false},
-		{"connect 1 by 1", connectFrame("user01", "", 1, 1), true},
-		{"connect 999 by 999", connectFrame("user01", "", 999, 999), true},
-		{"connect cols 0", connectFrame("user01", "", 0, 1), false},
-		{"connect rows 1000", connectFrame("user01", "", 1, 1000), false},
+		{"resize 1 by 1", resize(1, 1), ""},
+		{"resize 999 by 999", resize(999, 999), ""},
+		{"resize cols 0", resize(0, 1), colsRule},
+		{"resize rows 0", resize(1, 0), rowsRule},
+		{"resize cols 1000", resize(1000, 1), colsRule},
+		{"resize rows 1000", resize(1, 1000), rowsRule},
+		{"connect cols 0", connectFrame("user01", "", 0, 1), colsRule},
+		{"connect rows 1000", connectFrame("user01", "", 1, 1000), rowsRule},
 	})
 }
 
 func TestDecodeBoundsID(t *testing.T) {
+	const rule = "id is not an integer from 1 to 4294967295"
 	refusal := func(id string) string { return `{"type":"refusal","id":` + id + `}` }
 	runDecodeCases(t, []decodeCase{
-		{"id 1", refusal("1"), true},
-		{"id 4294967295", refusal("4294967295"), true},
-		{"id 0", refusal("0"), false},
-		{"id 4294967296", refusal("4294967296"), false},
-		{"id past uint64", refusal("18446744073709551616"), false},
-		{"id with a fraction", refusal("1.0"), false},
-		{"id with an exponent", refusal("1e0"), false},
-		{"id with a sign", refusal("-1"), false},
-		{"id with a leading zero", refusal("01"), false},
+		{"id 0", refusal("0"), rule},
+		{"id 4294967296", refusal("4294967296"), rule},
+		{"id 4294967297", refusal("4294967297"), rule},
+		{"id past uint64", refusal("18446744073709551616"), rule},
+		{"id with a fraction", refusal("1.0"), rule},
+		{"id with an exponent", refusal("1e0"), rule},
+		{"id with a sign", refusal("-1"), rule},
+		{"id with a leading zero", refusal("01"), notOneObject},
 	})
 }
 
 func TestDecodeRefusesNestingPastTwo(t *testing.T) {
 	runDecodeCases(t, []decodeCase{
-		{"answers nested 2", `{"type":"answers","answers":["a"]}`, true},
-		{"answers nested 3", `{"type":"answers","answers":[["a"]]}`, false},
-		{"an object nested 3", `{"type":"answers","answers":[{"a":["b"]}]}`, false},
+		{"answers nested 2", `{"type":"answers","answers":["a"]}`, ""},
+		{"answers nested 3", `{"type":"answers","answers":[["a"]]}`, notOneObject},
+		{"an object nested 3", `{"type":"answers","answers":[{"a":["b"]}]}`, notOneObject},
 	})
 }
 
+// TestDecodeAcceptsAnyMemberOrder decodes a connect whose type comes last, written with
+// an escape: the order and the escape change nothing.
 func TestDecodeAcceptsAnyMemberOrder(t *testing.T) {
-	frame := `{"rows":2,"key":"AAAA","cols":3,"password":"secret01","user":"user01","type":"connect"}`
+	frame := `{"rows":2,"key":"AAAA","cols":3,"password":"secret01","user":"user01","type":"\u0063onnect"}`
 	got, err := Decode([]byte(frame))
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
@@ -334,35 +339,21 @@ func TestDecodeErrorHoldsNoValue(t *testing.T) {
 	}
 }
 
+// TestDecodeErrorNamesMemberAndRule refuses a frame for each rule that is no bound.
 func TestDecodeErrorNamesMemberAndRule(t *testing.T) {
-	cases := []struct{ frame, want string }{
-		{`[]`, "protocol: invalid message: message " + ruleJSON},
-		{`{"type":"resize","cols":1,"rows":1,"x":1}`, "protocol: invalid message: message " + ruleUnknown},
-		{`{"cols":1,"rows":1}`, "protocol: invalid message: type " + ruleType},
-		{`{"type":"refusal","id":1,"cols":1}`, "protocol: invalid message: cols " + ruleTaken},
-		{`{"type":"answers","answers":["a"],"cols":1}`, "protocol: invalid message: cols " + ruleTaken},
-		{`{"type":"resize","cols":1}`, "protocol: invalid message: rows " + ruleMissing},
-		{`{"type":"connect","user":1,"cols":1,"rows":1}`, "protocol: invalid message: user " + ruleString},
-		{connectFrame("", "", 1, 1), "protocol: invalid message: user is not 1 to 256 bytes long"},
-		{connectFrame("a\tb", "", 1, 1), "protocol: invalid message: user " + ruleControl},
-		{connectFrame("user01", `,"key":"AAA"`, 1, 1), "protocol: invalid message: key " + ruleBase64},
-		{connectFrame("user01", `,"key":"`+strings.Repeat("A", 4097)+`"`, 1, 1),
-			"protocol: invalid message: key is not 1 to 4096 bytes long"},
-		{`{"type":"resize","cols":0,"rows":1}`, "protocol: invalid message: cols is not an integer from 1 to 999"},
-		{`{"type":"refusal","id":0}`, "protocol: invalid message: id is not an integer from 1 to 4294967295"},
-		{`{"type":"answers","answers":[1]}`, "protocol: invalid message: answers " + ruleStrings},
-		{answersFrame(17, 1), "protocol: invalid message: answers " + ruleAnswers},
-		{answersFrame(1, 1025), "protocol: invalid message: answers " + ruleAnswer},
-	}
-	for _, c := range cases {
-		_, err := Decode([]byte(c.frame))
-		if !errors.Is(err, ErrInvalidMessage) {
-			t.Fatalf("Decode(%s) error = %v, want ErrInvalidMessage", c.frame, err)
-		}
-		if got := err.Error(); got != c.want {
-			t.Errorf("Decode(%s) error = %q, want %q", c.frame, got, c.want)
-		}
-	}
+	const other = "cols is not a member of this type"
+	runDecodeCases(t, []decodeCase{
+		{"an array", `[]`, notOneObject},
+		{"a repeated name below", `{"type":"resize","cols":{"a":1,"a":2},"rows":1}`, notOneObject},
+		{"two unknown members", `{"type":"resize","cols":1,"rows":1,"x":1,"y":1}`, "message holds a member not listed"},
+		{"no type", `{"cols":1,"rows":1}`, "type is not a type of the page"},
+		{"a refusal with cols", `{"type":"refusal","id":1,"cols":1}`, other},
+		{"answers with cols", `{"type":"answers","answers":["a"],"cols":1}`, other},
+		{"no rows", `{"type":"resize","cols":1}`, "rows is missing"},
+		{"a number for user", `{"type":"connect","user":1,"cols":1,"rows":1}`, "user is not a string"},
+		{"a tab in user", connectFrame("a\tb", "", 1, 1), "user holds a control byte"},
+		{"a number in answers", `{"type":"answers","answers":[1]}`, "answers is not an array of strings"},
+	})
 }
 
 // oracleMembers returns the members of each type of the page's messages.

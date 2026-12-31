@@ -91,13 +91,19 @@ func TestPageSignerSignWithAlgorithmRefuses(t *testing.T) {
 	}
 	for _, c := range cases {
 		s := signerOf(t, key, c.answer)
-		if _, err := s.SignWithAlgorithm(nil, []byte("data"), ssh.KeyAlgoED25519); !errors.Is(err, c.want) {
+		_, err := s.SignWithAlgorithm(nil, []byte("data"), ssh.KeyAlgoED25519)
+		if !errors.Is(err, c.want) || err.Error() != c.want.Error() {
 			t.Errorf("%s: SignWithAlgorithm error = %v, want %v", c.name, err, c.want)
 		}
 	}
-	s := signerOf(t, key, sign)
-	if _, err := s.SignWithAlgorithm(nil, []byte("data"), ssh.KeyAlgoRSA); !errors.Is(err, errBadSignature) {
-		t.Errorf("another algorithm: SignWithAlgorithm error = %v, want errBadSignature", err)
+	key = newKey(t, "rsa")
+	sign = keyringSign(t, key, &flags)
+	for asked, signed := range map[string]uint32{ssh.KeyAlgoRSASHA512: 0, ssh.KeyAlgoRSA: 4} {
+		s := signerOf(t, key, func(data []byte, _ uint32) ([]byte, error) { return sign(data, signed) })
+		if _, err := s.SignWithAlgorithm(nil, []byte("data"), asked); !errors.Is(err, errBadSignature) {
+			t.Errorf("SignWithAlgorithm(%s) of a page that signed by flags %d error = %v, want errBadSignature",
+				asked, signed, err)
+		}
 	}
 }
 
