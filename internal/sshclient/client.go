@@ -2,10 +2,10 @@ package sshclient
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"slices"
 	"strings"
@@ -35,11 +35,9 @@ type Page interface {
 	Banner(ctx context.Context, text string) error
 }
 
-// The modulus sizes of an RSA key the page may announce.
-const (
-	minRSABits = 1024
-	maxRSABits = 16384
-)
+// minRSABits is the least modulus of an RSA key the page may announce; x/crypto refuses
+// one over 16384 bits.
+const minRSABits = 1024
 
 // ttySpeed is the baud rate the PTY reports, which only old programs read.
 const ttySpeed = 38400
@@ -123,15 +121,8 @@ func Dial(ctx context.Context, cfg *config.SSHConfig, target string, login proto
 	return logIn(ctx, conn, cfg.LoginTimeout, target, &login, key, page)
 }
 
-// rsaKey is the SSH wire form of an RSA public key.
-type rsaKey struct {
-	Type string
-	E    *big.Int
-	N    *big.Int
-}
-
 // parseKey returns the public key of blob, or ErrInvalidKey for a key that is no
-// Ed25519, ECDSA or RSA key of minRSABits to maxRSABits bits.
+// Ed25519, ECDSA or RSA key of at least minRSABits bits.
 func parseKey(blob []byte) (ssh.PublicKey, error) {
 	key, err := ssh.ParsePublicKey(blob)
 	if err != nil {
@@ -140,13 +131,24 @@ func parseKey(blob []byte) (ssh.PublicKey, error) {
 	switch key.Type() {
 	case ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521:
 		return key, nil
-	case ssh.KeyAlgoRSA:
-		var k rsaKey
-		if ssh.Unmarshal(blob, &k) == nil && k.N.BitLen() >= minRSABits && k.N.BitLen() <= maxRSABits {
-			return key, nil
-		}
+	}
+	if modulusBits(key) >= minRSABits {
+		return key, nil
 	}
 	return nil, fmt.Errorf("%w: a %s key", ErrInvalidKey, key.Type())
+}
+
+// modulusBits returns the bits of the modulus of key, 0 for a key that is not RSA.
+func modulusBits(key ssh.PublicKey) int {
+	k, ok := key.(ssh.CryptoPublicKey)
+	if !ok {
+		return 0
+	}
+	pub, ok := k.CryptoPublicKey().(*rsa.PublicKey)
+	if !ok {
+		return 0
+	}
+	return pub.N.BitLen()
 }
 
 // algorithms returns x/crypto's secure algorithms, then its insecure ones.
