@@ -19,6 +19,7 @@ const runMainEnv = "CMD_UBYTE_WEBSSH_BRIDGE_RUN_MAIN"
 func TestMain(m *testing.M) {
 	if os.Getenv(runMainEnv) != "" {
 		main()
+		return
 	}
 	goleak.VerifyTestMain(m)
 }
