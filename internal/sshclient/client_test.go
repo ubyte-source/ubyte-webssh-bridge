@@ -32,7 +32,10 @@ import (
 func rsaBlob(bits int) []byte {
 	n := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
 	n.Or(n, big.NewInt(1))
-	return ssh.Marshal(rsaKey{Type: ssh.KeyAlgoRSA, E: big.NewInt(65537), N: n})
+	return ssh.Marshal(struct {
+		Type string
+		E, N *big.Int
+	}{ssh.KeyAlgoRSA, big.NewInt(65537), n})
 }
 
 // acceptKey makes d accept testUser with the key of blob.
@@ -74,6 +77,11 @@ func TestParseKeyRefuses(t *testing.T) {
 		Key         []byte
 		Application string
 	}{"sk-ssh-ed25519@openssh.com", edKey[ed25519.SeedSize:], "ssh:"})
+	authority := newHostKey(t)
+	cert := &ssh.Certificate{Key: authority.PublicKey(), CertType: ssh.UserCert, ValidPrincipals: []string{testUser}}
+	if err = cert.SignCert(rand.Reader, authority); err != nil {
+		t.Fatal(err)
+	}
 	_, short := ssh.ParsePublicKey(nil)
 	cases := []struct {
 		name  string
@@ -85,6 +93,7 @@ func TestParseKeyRefuses(t *testing.T) {
 		{"an RSA 1023 key", rsaBlob(1023), ErrInvalidKey},
 		{"an RSA 16385 key", rsaBlob(16385), ErrInvalidKey},
 		{"a security key", security, ErrInvalidKey},
+		{"a certificate", cert.Marshal(), ErrInvalidKey},
 		{"garbage", []byte("user01"), short},
 		{"an empty blob", []byte{}, short},
 	}

@@ -251,8 +251,6 @@ func zeroText(kind string) string {
 	switch kind {
 	case kindBool:
 		return "false"
-	case kindDuration:
-		return "0s"
 	case kindInt:
 		return "0"
 	default:

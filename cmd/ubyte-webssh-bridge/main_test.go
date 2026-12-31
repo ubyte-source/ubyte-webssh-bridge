@@ -669,7 +669,6 @@ func limitRows() []limitRow {
 		{"internal/protocol.maxCells", "Terminal columns and rows"},
 		{"internal/sshclient.maxRounds", "Keyboard-interactive rounds of one login"},
 		{"internal/sshclient.maxPrompts", "Prompts of a round"},
-		{"internal/sshclient.maxRSABits", "RSA modulus of a key the page loads"},
 		{"internal/session.pongTimeout", "Pong after a ping"},
 		{"internal/session.outputTimeout", "A frame the page does not take"},
 		{"internal/session.inputTimeout", "A write to the shell the device does not take"},
