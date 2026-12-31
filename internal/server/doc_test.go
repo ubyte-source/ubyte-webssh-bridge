@@ -288,7 +288,8 @@ func closeBody(t *testing.T, resp *http.Response) {
 	}
 }
 
-// closeStatus reads conn until the server closes it and returns the close status.
+// closeStatus reads conn until the server closes it and returns the close status,
+// failing t unless the reason is the status's own.
 func closeStatus(t *testing.T, conn *websocket.Conn) websocket.StatusCode {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), awaitBound)
@@ -296,6 +297,12 @@ func closeStatus(t *testing.T, conn *websocket.Conn) websocket.StatusCode {
 	_, _, read := conn.Read(ctx)
 	if err := conn.CloseNow(); err != nil && !errors.Is(err, net.ErrClosed) {
 		t.Errorf("CloseNow() = %v, want nil", err)
+	}
+	closed, _ := errors.AsType[websocket.CloseError](read)
+	want := map[websocket.StatusCode]string{1001: "server shutting down", 4007: "too many sessions",
+		4008: "too many new sessions, retry later"}[closed.Code]
+	if closed.Reason != want {
+		t.Errorf("close reason of %d = %q, want %q", closed.Code, closed.Reason, want)
 	}
 	return websocket.CloseStatus(read)
 }

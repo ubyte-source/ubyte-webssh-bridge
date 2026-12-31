@@ -11,7 +11,8 @@ import (
 	"github.com/ubyte-source/ubyte-webssh-bridge/frontend"
 )
 
-// policyHeaders returns the headers withPolicy sets, with their values.
+// policyHeaders returns the headers withPolicy sets, with their values, and "" for the
+// one the bridge never sends.
 func policyHeaders() map[string]string {
 	return map[string]string{
 		"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
@@ -21,6 +22,7 @@ func policyHeaders() map[string]string {
 		"Cross-Origin-Opener-Policy":   "same-origin",
 		"Cross-Origin-Resource-Policy": "same-origin",
 		"Cache-Control":                "no-cache",
+		"Strict-Transport-Security":    "",
 	}
 }
 

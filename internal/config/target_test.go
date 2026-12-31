@@ -47,21 +47,22 @@ func TestJoinTargetGivesOneSpelling(t *testing.T) {
 }
 
 // TestJoinTargetRefusesWhatIsNoTarget joins hosts and ports one step past each edge:
-// each is ErrInvalidTarget.
+// each is ErrInvalidTarget itself, whose text quotes neither.
 func TestJoinTargetRefusesWhatIsNoTarget(t *testing.T) {
 	long := strings.Repeat("a", 64)
 	name254 := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 62)
 	for _, tc := range []struct{ host, port string }{
-		{"fe80::1%", "22"}, {"fe80::1%a]b", "22"}, {"fe80::1%a%b", "22"}, {"fe80::1%a b", "22"},
+		{"fe80::1%", "22"}, {"fe80::1%a]b", "22"}, {"fe80::1%a%b", "22"}, {"::ffff:192.0.2.10%a b", "22"},
 		{"fe80::1%-eth0", "22"}, {"192.0.2.10%eth0", "22"}, {"[2001:db8::1]", "22"}, {"", "22"}, {".", "22"},
-		{"-device.example.test", "22"}, {"device-.example.test", "22"}, {"a..b", "22"}, {".a", "22"},
+		{"-device.example.test", "22"}, {"device-.example.test", "22"}, {"a..b", "22"}, {".a", "22"}, {"a..", "22"},
 		{long + ".example.test", "22"}, {name254, "22"}, {name254 + ".", "22"}, {"a b", "22"}, {"dévice", "22"},
 		{"device.example.test", "0"}, {"device.example.test", "000"}, {"device.example.test", "65536"},
 		{"device.example.test", "065536"}, {"device.example.test", "+22"}, {"device.example.test", "-22"},
 		{"device.example.test", ""}, {"device.example.test", "2_2"}, {"device.example.test", " 22"},
 		{"device.example.test", "0x16"}, {"device.example.test", "x"},
 	} {
-		if got, err := JoinTarget(tc.host, tc.port); !errors.Is(err, ErrInvalidTarget) || got != "" {
+		got, err := JoinTarget(tc.host, tc.port)
+		if !errors.Is(err, ErrInvalidTarget) || err.Error() != "invalid target" || got != "" {
 			t.Errorf("JoinTarget(%q, %q) = %q, %v, want ErrInvalidTarget", tc.host, tc.port, got, err)
 		}
 	}
@@ -119,8 +120,10 @@ func TestListenAddressReadsHostAndPort(t *testing.T) {
 		"localhost:8443", "8443", "127.0.0.1:0", "127.0.0.1:000", "127.0.0.1:65536", "127.0.0.1:x",
 		"127.0.0.1:+8443", "127.0.0.1:", "",
 	} {
-		if got, err := listenAddress(raw); !errors.Is(err, errListenAddress) || got != "" {
-			t.Errorf("listenAddress(%q) = %q, %v, want errListenAddress", raw, got, err)
+		got, err := listenAddress(raw)
+		want := strconv.Quote(raw) + " is not host:port with an IP or no host and a port from 1 to 65535"
+		if !errors.Is(err, errListenAddress) || err.Error() != want || got != "" {
+			t.Errorf("listenAddress(%q) = %q, %v, want %q", raw, got, err, want)
 		}
 	}
 }

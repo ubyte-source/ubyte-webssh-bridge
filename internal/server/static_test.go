@@ -2,6 +2,7 @@ package server
 
 import (
 	"io/fs"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -38,11 +39,17 @@ func pageFiles(t *testing.T) []string {
 }
 
 // TestServeFileServesEveryFile requests every file of the page, / for index.html: each
-// answers 200 with its bytes and the media type of its extension.
+// answers 200 with its bytes, no date and the media type of its extension, whatever the
+// host's table says of it.
 func TestServeFileServesEveryFile(t *testing.T) {
 	types := map[string]string{
 		".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
 		".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
+	}
+	for ext := range types {
+		if err := mime.AddExtensionType(ext, "application/x-host"); err != nil {
+			t.Fatalf("mime.AddExtensionType(%s) = %v, want nil", ext, err)
+		}
 	}
 	files := frontend.Files()
 	names := pageFiles(t)
@@ -56,10 +63,10 @@ func TestServeFileServesEveryFile(t *testing.T) {
 			target = "/"
 		}
 		rec := serveRequest(t, testTarget, http.MethodGet, target)
-		if rec.Code != http.StatusOK || rec.Body.String() != string(want) ||
+		if rec.Code != http.StatusOK || rec.Body.String() != string(want) || rec.Header().Get("Last-Modified") != "" ||
 			rec.Header().Get("Content-Type") != types[path.Ext(name)] {
-			t.Errorf("GET %s = %d, %s, %d bytes, want 200, %s and its %d bytes", target, rec.Code,
-				rec.Header().Get("Content-Type"), rec.Body.Len(), types[path.Ext(name)], len(want))
+			t.Errorf("GET %s = %d, %v, %d bytes, want 200, %s without a date and its %d bytes", target, rec.Code,
+				rec.Header(), rec.Body.Len(), types[path.Ext(name)], len(want))
 		}
 	}
 }
@@ -70,6 +77,7 @@ func TestServeFileAnswersNotFound(t *testing.T) {
 	for _, tc := range []struct{ route, target string }{
 		{testTarget, "/javascript/"}, {testTarget, "/javascript"}, {testTarget, "/missing.js"},
 		{testTarget, "/ws/a/1"}, {"", "/ws"}, {testTarget, "/public/index.html"}, {testTarget, "/%00"},
+		{testTarget, "/index.html/"},
 	} {
 		rec := serveRequest(t, tc.route, http.MethodGet, tc.target)
 		if rec.Code != http.StatusNotFound || rec.Body.String() != "not found\n" {

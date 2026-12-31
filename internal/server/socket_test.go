@@ -1,14 +1,19 @@
 package server
 
 import (
+	"bufio"
+	"context"
+	"errors"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -27,7 +32,7 @@ type addressCase struct {
 	client, peer string
 }
 
-// addressCases returns the cases of section 7.1 of the client address.
+// addressCases returns the cases of the client address behind trusted proxies.
 func addressCases() []addressCase {
 	loopback := []string{"127.0.0.0/8", "::1/128"}
 	proxies := []string{"127.0.0.0/8", "192.0.2.0/24"}
@@ -56,6 +61,8 @@ func addressCases() []addressCase {
 			client: "127.0.0.1", peer: "127.0.0.1"},
 		{name: "X-Real-IP with a zone", remote: "127.0.0.1:4000", realIPText: "fe80::1%eth0", trusted: loopback,
 			client: "127.0.0.1", peer: "127.0.0.1"},
+		{name: "X-Real-IP IPv4-mapped", remote: "127.0.0.1:4000", realIPText: "::ffff:203.0.113.8", trusted: loopback,
+			client: "203.0.113.8", peer: "127.0.0.1"},
 		{name: "X-Real-IP beside X-Forwarded-For", remote: "127.0.0.1:4000", forwarded: []string{"203.0.113.7"},
 			realIPText: "203.0.113.8", trusted: loopback, client: "203.0.113.7", peer: "127.0.0.1"},
 		{name: "IPv6", remote: "[::1]:4000", forwarded: []string{"2001:db8::7"}, trusted: loopback,
@@ -213,18 +220,21 @@ func (r *running) get(t *testing.T, path string, header http.Header) (status int
 	return resp.StatusCode, b.String()
 }
 
-// TestServeSocketRefusesWithoutOrigin sends the upgrade without Origin through a
-// trusted proxy: 403 origin required, and the record names the client the proxy
-// forwarded and the peer.
+// TestServeSocketRefusesWithoutOrigin requests each route without Origin through a
+// trusted proxy, the path's with a host that is no name: 403 origin required before any
+// other check, and the record names the client the proxy forwarded and the peer.
 func TestServeSocketRefusesWithoutOrigin(t *testing.T) {
-	r := serveTest(t, testConfig(testTarget))
-	status, body := r.get(t, "/ws", http.Header{"X-Forwarded-For": {"203.0.113.7"}})
-	if status != http.StatusForbidden || body != "origin required\n" {
-		t.Errorf("GET /ws without Origin = %d %q, want 403 origin required", status, body)
-	}
-	rec := awaitRefused(t, r, refusedOrigin)
-	if rec["client"] != "203.0.113.7" || rec["peer"] != "127.0.0.1" || rec["level"] != "DEBUG" || rec["target"] != nil {
-		t.Errorf("refused record = %v, want client 203.0.113.7, peer 127.0.0.1, at debug, no target", rec)
+	for _, tc := range []struct{ route, path string }{{testTarget, "/ws"}, {"", "/ws/bad_host-/22"}} {
+		r := serveTest(t, testConfig(tc.route))
+		status, body := r.get(t, tc.path, http.Header{"X-Forwarded-For": {"203.0.113.7"}})
+		if status != http.StatusForbidden || body != "origin required\n" {
+			t.Errorf("GET %s without Origin = %d %q, want 403 origin required", tc.path, status, body)
+		}
+		rec := awaitRefused(t, r, refusedOrigin)
+		if rec["client"] != "203.0.113.7" || rec["peer"] != "127.0.0.1" || rec["level"] != "DEBUG" ||
+			rec["target"] != nil {
+			t.Errorf("refused record = %v, want client 203.0.113.7, peer 127.0.0.1, at debug, no target", rec)
+		}
 	}
 }
 
@@ -243,9 +253,11 @@ func TestServeSocketRefusesAnInvalidTarget(t *testing.T) {
 }
 
 // TestServeSocketRefusesAForeignOrigin dials with the Origin of another site: 403 from
-// the upgrade, logged with its error.
+// the upgrade, logged with its error, and the client's one new session stays unspent.
 func TestServeSocketRefusesAForeignOrigin(t *testing.T) {
-	r := serveTest(t, testConfig(testTarget))
+	cfg := testConfig(testTarget)
+	cfg.Rate.Burst, cfg.Rate.Interval = 1, time.Hour
+	r := serveTest(t, cfg)
 	_, hs, err := r.dialWith(t, "/ws", http.Header{"Origin": {"https://evil.example.test"}})
 	if err == nil || hs.status != http.StatusForbidden {
 		t.Errorf("upgrade from a foreign Origin = %d, %v, want 403", hs.status, err)
@@ -253,10 +265,45 @@ func TestServeSocketRefusesAForeignOrigin(t *testing.T) {
 	if rec := awaitRefused(t, r, refusedUpgrade); rec["target"] != testTarget || rec["error"] == nil {
 		t.Errorf("refused record = %v, want the target and the error", rec)
 	}
+	if !r.server.rate.admit(rateKey(netip.MustParseAddr("127.0.0.1"))) {
+		t.Error("the refused upgrade spent the client's new session, want it left")
+	}
+}
+
+// drainingWriter is a response whose hijack fails, once it drained server for a second.
+type drainingWriter struct {
+	*httptest.ResponseRecorder
+
+	server  *Server
+	drained error
+}
+
+func (w *drainingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	w.drained = w.server.drain(ctx)
+	return nil, nil, http.ErrHijacked
+}
+
+// TestServeSocketHoldsTheStopBeforeTheHijack drains the sessions while a request takes
+// its connection over from net/http, whose shutdown then ignores it: the drain waits.
+func TestServeSocketHoldsTheStopBeforeTheHijack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log, _ := newLogger()
+		w := &drainingWriter{ResponseRecorder: httptest.NewRecorder(), server: New(testConfig(testTarget), log)}
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://bridge.example.test/ws", http.NoBody)
+		r.Header = http.Header{"Origin": {"https://bridge.example.test"}, "Connection": {"Upgrade"},
+			"Upgrade": {"websocket"}, "Sec-Websocket-Version": {"13"},
+			"Sec-Websocket-Key": {"dXNlcjAxdXNlcjAxdXNlcg=="}}
+		w.server.handler.ServeHTTP(w, r)
+		if !errors.Is(w.drained, context.DeadlineExceeded) {
+			t.Errorf("drain during the hijack = %v, want it to wait for the session", w.drained)
+		}
+	})
 }
 
 // TestServeSocketClosesBusy fills the caps and dials: the session closes with 4007 and
-// its reason.
+// its reason, and the record of a close that succeeds has no error.
 func TestServeSocketClosesBusy(t *testing.T) {
 	r := serveTest(t, testConfig(testTarget))
 	admits(r.server.caps, r.server.cfg.Conn.MaxTotal)
@@ -267,7 +314,9 @@ func TestServeSocketClosesBusy(t *testing.T) {
 	if got := closeStatus(t, conn); got != websocket.StatusCode(protocol.CloseBusy) {
 		t.Errorf("close status = %d, want %d", got, protocol.CloseBusy)
 	}
-	awaitRefused(t, r, refusedBusy)
+	if _, failed := awaitRefused(t, r, refusedBusy)["error"]; failed {
+		t.Errorf("refused record = %v, want no error", r.log.records("refused"))
+	}
 }
 
 // TestServeSocketKeysTheRateByTheForwardedClient gives each client one session an hour
@@ -316,9 +365,9 @@ func TestServeSocketLogsAFailedClose(t *testing.T) {
 	}
 }
 
-// TestServeSocketRunsASession dials the route of each mode, the path's through the
-// trusted proxy: the session runs, names the peer only when it is not the client,
-// holds its place in the caps while it runs, and gives it back once the page closes.
+// TestServeSocketRunsASession dials the route of each mode, offering compression: the
+// session runs without it, names its target in one spelling and the peer only when it
+// is not the client, and holds its place in the caps until the page closes.
 func TestServeSocketRunsASession(t *testing.T) {
 	for _, tc := range []struct {
 		route, path  string
@@ -326,10 +375,11 @@ func TestServeSocketRunsASession(t *testing.T) {
 		client, peer any
 	}{
 		{testTarget, "/ws", http.Header{}, "127.0.0.1", nil},
-		{"", "/ws/192.0.2.10/22", http.Header{"X-Forwarded-For": {"203.0.113.7"}}, "203.0.113.7", "127.0.0.1"},
+		{"", "/ws/192.0.2.10/022", http.Header{"X-Forwarded-For": {"203.0.113.7"}}, "203.0.113.7", "127.0.0.1"},
 	} {
 		r := serveTest(t, testConfig(tc.route))
 		tc.header.Set("Origin", "https://"+r.addr)
+		tc.header.Set("Sec-WebSocket-Extensions", "permessage-deflate")
 		conn, _, err := r.dialWith(t, tc.path, tc.header)
 		if err != nil {
 			t.Fatalf("dial %s = %v, want the handshake", tc.path, err)
@@ -340,8 +390,10 @@ func TestServeSocketRunsASession(t *testing.T) {
 		if !waitUntil(func() bool { return len(r.log.records("session started")) == 1 }) {
 			t.Fatalf("dial %s: no session started record within %v", tc.path, awaitBound)
 		}
-		if started := r.log.record(t, "session started"); started["client"] != tc.client || started["peer"] != tc.peer {
-			t.Errorf("dial %s: record %v, want client %v and peer %v", tc.path, started, tc.client, tc.peer)
+		if started := r.log.record(t, "session started"); started["client"] != tc.client ||
+			started["peer"] != tc.peer || started["target"] != testTarget {
+			t.Errorf("dial %s: record %v, want client %v, peer %v and target %s", tc.path, started, tc.client, tc.peer,
+				testTarget)
 		}
 		if err := conn.Close(websocket.StatusNormalClosure, ""); err != nil {
 			t.Logf("Close() = %v", err)

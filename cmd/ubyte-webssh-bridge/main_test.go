@@ -37,9 +37,6 @@ import (
 	"github.com/ubyte-source/ubyte-webssh-bridge/internal/config"
 )
 
-// awaitBound bounds each wait of a test for the bridge.
-const awaitBound = 10 * time.Second
-
 // errLost is the failure of every write to lostOutput.
 var errLost = errors.New("output lost")
 
@@ -48,40 +45,45 @@ type lostOutput struct{}
 
 func (lostOutput) Write([]byte) (int, error) { return 0, errLost }
 
-// output keeps what a run writes, from any goroutine.
+// output keeps what a run writes, from any goroutine, and signals each write.
 type output struct {
-	mu   sync.Mutex
-	text strings.Builder
+	wrote chan struct{}
+	mu    sync.Mutex
+	text  strings.Builder
 }
+
+func newOutput() *output { return &output{wrote: make(chan struct{}, 1)} }
 
 func (o *output) Write(p []byte) (int, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	o.text.Write(p)
+	o.mu.Unlock()
+	select {
+	case o.wrote <- struct{}{}:
+	default:
+	}
 	return len(p), nil
 }
 
+// String returns the text written, each record without its time.
 func (o *output) String() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.text.String()
+	return untimed(o.text.String())
 }
 
-// await reports whether a record of msg is written within awaitBound.
-func (o *output) await(msg string) bool {
-	return waitUntil(func() bool { return len(recordsOf(o.String(), msg)) > 0 })
-}
-
-// waitUntil reports whether holds turns true within awaitBound, polling it.
-func waitUntil(holds func() bool) bool {
-	deadline := time.Now().Add(awaitBound)
-	for !holds() {
-		if time.Now().After(deadline) {
-			return false
+// await fails t unless the text written holds part within awaitBound.
+func (o *output) await(t *testing.T, part string) {
+	t.Helper()
+	bound := time.NewTimer(awaitBound)
+	defer bound.Stop()
+	for !strings.Contains(o.String(), part) {
+		select {
+		case <-o.wrote:
+		case <-bound.C:
+			t.Fatalf("the run wrote %q within %v, want %q", o.String(), awaitBound, part)
 		}
-		time.Sleep(time.Millisecond)
 	}
-	return true
 }
 
 // pairFiles writes to a directory of t a self-signed certificate and its key as PEM
@@ -129,7 +131,7 @@ func closeRoot(t *testing.T, root *os.Root) {
 }
 
 // setEnvironment empties every UWSB_ variable for t, then sets the listener address,
-// a TLS pair of the test and env.
+// a TLS pair of the test, two variables that no setting reads and env.
 func setEnvironment(t *testing.T, address string, env map[string]string) {
 	t.Helper()
 	for _, pair := range os.Environ() {
@@ -141,95 +143,110 @@ func setEnvironment(t *testing.T, address string, env map[string]string) {
 	t.Setenv("UWSB_SERVER_ADDRESS", address)
 	t.Setenv("UWSB_SERVER_CERT", cert)
 	t.Setenv("UWSB_SERVER_KEY", key)
+	t.Setenv("UWSB_ZED", "hunter2")
+	t.Setenv("UWSB_ALPHA", "hunter2")
 	for name, v := range env {
 		t.Setenv(name, v)
 	}
 }
 
-// textOf returns the text of the attribute key of rec.
-func textOf(rec map[string]any, key string) string {
-	return fmt.Sprint(rec[key])
+// startRecords returns the records a run writes at its start on address with the route
+// and the caps given, as JSON members: the start record, then the unread variables.
+func startRecords(address, route, caps string) string {
+	return fmt.Sprintf(`{"level":"INFO","msg":"starting ubyte-webssh-bridge","version":"dev","address":%q,%s,`+
+		`"certificate":%q,"certificate_key":%q,%s}`+"\n"+
+		`{"level":"WARN","msg":"unread variable","name":"UWSB_ALPHA"}`+"\n"+
+		`{"level":"WARN","msg":"unread variable","name":"UWSB_ZED"}`+"\n",
+		address, route, os.Getenv("UWSB_SERVER_CERT"), os.Getenv("UWSB_SERVER_KEY"), caps)
 }
 
-// loadConfig returns the configuration of the environment.
-func loadConfig(t *testing.T) *config.Config {
+// pathStart returns the startRecords of the path route on address at the default caps.
+func pathStart(address string) string {
+	return startRecords(address, `"route":"/ws/{host}/{port}"`, `"conn_max_total":1000,"conn_max_per_host":10`)
+}
+
+// goldenUsage returns the usage of the command.
+func goldenUsage(t *testing.T) string {
 	t.Helper()
-	cfg, err := config.Load([]string{}, io.Discard)
-	if err != nil {
-		t.Fatalf("config.Load() = %v, want nil", err)
-	}
-	return cfg
+	return moduleText(t, "internal/config/testdata/ubyte-webssh-bridge-help.golden")
 }
 
 // TestRunWritesTheUsage runs -h: the golden usage on stderr, nothing on stdout, 0.
 func TestRunWritesTheUsage(t *testing.T) {
 	var stdout, stderr strings.Builder
-	if got := run(t.Context(), []string{"-h"}, &stdout, &stderr); got != exitClean {
-		t.Errorf("run(-h) = %d, want %d", got, exitClean)
-	}
-	golden := moduleText(t, "internal/config/testdata/ubyte-webssh-bridge-help.golden")
-	if stderr.String() != golden || stdout.Len() != 0 {
-		t.Errorf("run(-h) wrote stdout %q, stderr\n%s\nwant nothing and the golden usage", stdout.String(),
-			stderr.String())
+	got := run(t.Context(), []string{"-h"}, &stdout, &stderr)
+	if golden := goldenUsage(t); got != exitClean || stderr.String() != golden || stdout.Len() != 0 {
+		t.Errorf("run(-h) = %d, stdout %q, stderr\n%s\nwant %d, nothing and the golden usage", got, stdout.String(),
+			stderr.String(), exitClean)
 	}
 }
 
-// TestRunPrintsTheVersion runs -version: the version and the Go release on stdout, 0.
+// TestRunPrintsTheVersion runs -version in a build stamped 2.0.4: the version and the
+// Go release on stdout, 0.
 func TestRunPrintsTheVersion(t *testing.T) {
+	built := version
+	version = "2.0.4"
+	defer func() { version = built }()
 	var stdout, stderr strings.Builder
 	got := run(t.Context(), []string{"-version"}, &stdout, &stderr)
-	if want := "dev (go=" + runtime.Version() + ")\n"; got != exitClean || stdout.String() != want ||
+	if want := "2.0.4 (go=" + runtime.Version() + ")\n"; got != exitClean || stdout.String() != want ||
 		stderr.Len() != 0 {
 		t.Errorf("run(-version) = %d, stdout %q, stderr %q, want %d and %q", got, stdout.String(),
 			stderr.String(), exitClean, want)
 	}
 }
 
-// TestWriteOutputReportsALostOutput writes to an output that fails: exitFailure.
+// TestWriteOutputReportsALostOutput runs the usage, the version and a refused command
+// line with outputs that fail: exitFailure.
 func TestWriteOutputReportsALostOutput(t *testing.T) {
-	if got := writeOutput(lostOutput{}, []byte("x"), exitClean); got != exitFailure {
-		t.Errorf("writeOutput(a lost output) = %d, want %d", got, exitFailure)
+	for _, arg := range []string{"-h", "-version", "-unknown"} {
+		if got := run(t.Context(), []string{arg}, lostOutput{}, lostOutput{}); got != exitFailure {
+			t.Errorf("run(%s) with lost outputs = %d, want %d", arg, got, exitFailure)
+		}
 	}
 }
 
 // TestRunExitsTwoOnARefusedConfiguration runs an unknown flag, which writes the usage
-// beside the record, and a variable out of range, which writes the record alone: both
-// exit 2.
+// before the record, and a variable out of range, which writes the record alone, on
+// stderr: both exit 2.
 func TestRunExitsTwoOnARefusedConfiguration(t *testing.T) {
-	setEnvironment(t, "127.0.0.1:8443", nil)
-	var stdout, stderr strings.Builder
-	got := run(t.Context(), []string{"-health-enabled"}, &stdout, &stderr)
-	recs := recordsOf(stderr.String(), "invalid configuration")
-	if got != exitInvalid || stdout.Len() != 0 || len(recs) != 1 || recs[0]["level"] != "ERROR" ||
-		!strings.HasPrefix(stderr.String(), "Usage of ubyte-webssh-bridge:\n") {
-		t.Errorf("run(-health-enabled) = %d, stdout %q, stderr %q, want %d, the usage and the record", got,
-			stdout.String(), stderr.String(), exitInvalid)
-	}
-	t.Setenv("UWSB_RATE_BURST", "0")
-	stderr.Reset()
-	got = run(t.Context(), []string{}, &stdout, &stderr)
-	recs = recordsOf(stderr.String(), "invalid configuration")
-	if got != exitInvalid || len(recs) != 1 || strings.Contains(stderr.String(), "Usage of") ||
-		!strings.Contains(textOf(recs[0], "error"), "-rate-burst (UWSB_RATE_BURST)") {
-		t.Errorf("run() with UWSB_RATE_BURST=0 = %d, stderr %q, want %d and the record alone", got,
-			stderr.String(), exitInvalid)
+	setEnvironment(t, "127.0.0.1:8443", map[string]string{"UWSB_RATE_BURST": "0"})
+	const burst = "-rate-burst (UWSB_RATE_BURST): 0 is outside 1-10000"
+	for _, tc := range []struct {
+		usage, problems string
+		args            []string
+	}{
+		{problems: burst},
+		{usage: goldenUsage(t), args: []string{"-unknown"}, problems: burst + `\ncommand line: argument 1 is ` +
+			"an unknown flag, a flag without its value or a malformed flag"},
+	} {
+		var stdout, stderr strings.Builder
+		got := run(t.Context(), tc.args, &stdout, &stderr)
+		want := tc.usage + `{"level":"ERROR","msg":"invalid configuration","error":"` + tc.problems + "\"}\n"
+		if got != exitInvalid || stdout.Len() != 0 || untimed(stderr.String()) != want {
+			t.Errorf("run(%q) = %d, stdout %q, stderr %q, want %d, nothing and %q", tc.args, got, stdout.String(),
+				stderr.String(), exitInvalid, want)
+		}
 	}
 }
 
-// TestRunProbesTheListenAddress runs -health against a listener the test opens, 0, and
-// against a port nothing listens on, 1.
+// TestRunProbesTheListenAddress runs -health against a listener the test opens, 0 and
+// no record, and against a port nothing listens on, 1 and the record of the probe on
+// stdout.
 func TestRunProbesTheListenAddress(t *testing.T) {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() = %v, want nil", err)
-	}
-	defer closeListener(t, ln)
-	for address, want := range map[string]int{ln.Addr().String(): exitClean, refusedAddress: exitFailure} {
-		setEnvironment(t, address, nil)
+	for _, tc := range []struct {
+		address, records string
+		want             int
+	}{
+		{address: listen(t, "127.0.0.1:0").Addr().String(), want: exitClean},
+		{address: refusedAddress, records: probeFailed, want: exitFailure},
+	} {
+		setEnvironment(t, tc.address, map[string]string{"UWSB_SSH_TARGET": "192.0.2.10:22"})
 		var stdout, stderr strings.Builder
-		if got := run(t.Context(), []string{"-health"}, &stdout, &stderr); got != want {
-			t.Errorf("run(-health) on %s = %d, stdout %q, want %d", address, got, stdout.String(), want)
+		got := run(t.Context(), []string{"-health"}, &stdout, &stderr)
+		if got != tc.want || untimed(stdout.String()) != tc.records || stderr.Len() != 0 {
+			t.Errorf("run(-health) on %s = %d, stdout %q, stderr %q, want %d, %q and none", tc.address, got,
+				stdout.String(), stderr.String(), tc.want, tc.records)
 		}
 	}
 }
@@ -237,13 +254,7 @@ func TestRunProbesTheListenAddress(t *testing.T) {
 // TestRunProbesUnderTheContext runs -health against a listener the test opens under a
 // canceled context: the probe ends with the context, 1.
 func TestRunProbesUnderTheContext(t *testing.T) {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() = %v, want nil", err)
-	}
-	defer closeListener(t, ln)
-	setEnvironment(t, ln.Addr().String(), nil)
+	setEnvironment(t, listen(t, "127.0.0.1:0").Addr().String(), nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var stdout, stderr strings.Builder
@@ -253,170 +264,165 @@ func TestRunProbesUnderTheContext(t *testing.T) {
 }
 
 // TestRunExitsOneOnAListenFailure runs on an address another listener holds: the
-// record names it, and the run exits 1.
+// records of the start, then the one that names the address, and the run exits 1.
 func TestRunExitsOneOnAListenFailure(t *testing.T) {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() = %v, want nil", err)
-	}
-	defer closeListener(t, ln)
-	setEnvironment(t, ln.Addr().String(), nil)
+	address := listen(t, "127.0.0.1:0").Addr().String()
+	setEnvironment(t, address, nil)
 	var stdout, stderr strings.Builder
-	got := run(t.Context(), []string{}, &stdout, &stderr)
-	recs := recordsOf(stdout.String(), "listen failed")
-	if got != exitFailure || len(recs) != 1 || recs[0]["address"] != ln.Addr().String() || recs[0]["error"] == nil {
-		t.Errorf("run() on a held address = %d, records %q, want %d and listen failed", got, stdout.String(),
-			exitFailure)
+	got := run(t.Context(), nil, &stdout, &stderr)
+	want := pathStart(address) + `{"level":"ERROR","msg":"listen failed","address":"` + address +
+		`","error":"listen tcp ` + address + `: bind: address already in use"}` + "\n"
+	if got != exitFailure || untimed(stdout.String()) != want || stderr.Len() != 0 {
+		t.Errorf("run() on a held address = %d, stdout %q, stderr %q, want %d and %q", got, stdout.String(),
+			stderr.String(), exitFailure, want)
 	}
 }
 
-// freeAddress returns a loopback address that nothing listens on: the test listens on
-// a free port and closes it.
-func freeAddress(t *testing.T) string {
+// freeAddress returns address, whose port is 0, with a port that nothing listens on.
+func freeAddress(t *testing.T, address string) string {
 	t.Helper()
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() = %v, want nil", err)
+	ln := listen(t, address)
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close the listener = %v, want nil", err)
 	}
-	closeListener(t, ln)
 	return ln.Addr().String()
 }
 
-// TestRunServesUntilTheContextEnds runs on a free loopback port until the test
-// cancels: the start record, the unread variable, serving, stopping, and 0.
+// TestRunServesUntilTheContextEnds runs with -server-debug on a free port of the IPv6
+// loopback until the test cancels, a client that sends nothing meanwhile: the records
+// of the start, serving, net/http's own at debug, stopping, and 0.
 func TestRunServesUntilTheContextEnds(t *testing.T) {
-	address := freeAddress(t)
-	setEnvironment(t, address, map[string]string{"UWSB_SESSION_IDLE_TIMEOUT": "30m"})
+	address := freeAddress(t, "[::1]:0")
+	setEnvironment(t, address, nil)
 	ctx, cancel := context.WithCancel(t.Context())
-	out := new(output)
+	defer cancel()
+	stdout, stderr := newOutput(), newOutput()
 	status := make(chan int, 1)
-	go func() { status <- run(ctx, []string{}, out, out) }()
-	if !out.await("serving") {
-		t.Fatalf("no serving record within %v: %s", awaitBound, out.String())
+	go func() { status <- run(ctx, []string{"-server-debug"}, stdout, stderr) }()
+	stdout.await(t, `"msg":"serving"`)
+	conn, err := new(net.Dialer).DialContext(ctx, "tcp", address)
+	if err != nil {
+		t.Fatalf("dial the bridge = %v, want nil", err)
 	}
+	if err = conn.Close(); err != nil {
+		t.Errorf("close the connection = %v, want nil", err)
+	}
+	stdout.await(t, `"level":"DEBUG"`)
 	cancel()
-	if got := <-status; got != exitClean || !out.await("stopping") {
-		t.Errorf("run() after the cancel = %d, records %s, want %d and stopping", got, out.String(), exitClean)
-	}
-	start := recordsOf(out.String(), "starting ubyte-webssh-bridge")
-	unread := recordsOf(out.String(), "unread variable")
-	if len(start) != 1 || start[0]["address"] != address || start[0]["version"] != "dev" || len(unread) != 1 ||
-		unread[0]["name"] != "UWSB_SESSION_IDLE_TIMEOUT" || unread[0]["level"] != "WARN" {
-		t.Errorf("records %s, want the start record and the unread variable", out.String())
+	want := pathStart(address) + `{"level":"INFO","msg":"serving","address":"` + address + `"}` + "\n" +
+		`{"level":"DEBUG","msg":"http: TLS handshake error from ` + conn.LocalAddr().String() + `: EOF"}` + "\n" +
+		`{"level":"INFO","msg":"stopping","cause":"context canceled"}` + "\n"
+	select {
+	case got := <-status:
+		if got != exitClean || stdout.String() != want || stderr.String() != "" {
+			t.Errorf("run() after the cancel = %d, stdout %q, stderr %q, want %d and %q", got, stdout.String(),
+				stderr.String(), exitClean, want)
+		}
+	case <-time.After(awaitBound):
+		t.Fatalf("run() still serves %v after the cancel, stdout %q, want it stopped", awaitBound, stdout.String())
 	}
 }
 
-// TestLogStartNamesTheRoute logs the start of each route: the pinned one names its
-// target and no per-host cap, the path one its per-host cap and no target.
+// TestLogStartNamesTheRoute logs the start of the pinned route under the context: its
+// target and no per-host cap.
 func TestLogStartNamesTheRoute(t *testing.T) {
-	for _, target := range []string{"192.0.2.10:22", ""} {
-		setEnvironment(t, "127.0.0.1:8443", map[string]string{"UWSB_SSH_TARGET": target})
-		cfg := loadConfig(t)
-		var out strings.Builder
-		logStart(t.Context(), newLogger(&out, slog.LevelInfo), cfg)
-		recs := recordsOf(out.String(), "starting ubyte-webssh-bridge")
-		want := map[string]any{"route": routePath, "target": nil, "conn_max_per_host": float64(10)}
-		if target != "" {
-			want = map[string]any{"route": routePinned, "target": target, "conn_max_per_host": nil}
-		}
-		if len(recs) != 1 || recs[0]["certificate"] != cfg.Server.CertFile ||
-			recs[0]["certificate_key"] != cfg.Server.KeyFile || recs[0]["conn_max_total"] != float64(1000) {
-			t.Fatalf("records %q, want one start record with the TLS files and the total cap", out.String())
-		}
-		for key, value := range want {
-			if recs[0][key] != value {
-				t.Errorf("target %q: %s = %v, want %v", target, key, recs[0][key], value)
-			}
-		}
+	setEnvironment(t, "127.0.0.1:8443", map[string]string{"UWSB_SSH_TARGET": "192.0.2.10:22"})
+	cfg, err := config.Load(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("config.Load() = %v, want nil", err)
+	}
+	var out strings.Builder
+	ctx, log := markedLogger(t, &out)
+	logStart(ctx, log, cfg)
+	want := startRecords("127.0.0.1:8443", `"route":"/ws","target":"192.0.2.10:22"`, `"conn_max_total":1000`)
+	if got := untimed(out.String()); got != want {
+		t.Errorf("logStart() wrote %q, want %q", got, want)
 	}
 }
 
-// TestStoppedMapsTheEndToTheExitStatus maps nil to 0 and a failure to 1, logged.
+// TestStoppedMapsTheEndToTheExitStatus maps nil to 0 and a failure to 1, logged under
+// the context.
 func TestStoppedMapsTheEndToTheExitStatus(t *testing.T) {
 	var out strings.Builder
-	log := newLogger(&out, slog.LevelInfo)
-	if got := stopped(t.Context(), log, nil); got != exitClean || out.Len() != 0 {
+	ctx, log := markedLogger(t, &out)
+	if got := stopped(ctx, log, nil); got != exitClean || out.Len() != 0 {
 		t.Errorf("stopped(nil) = %d, records %q, want %d and none", got, out.String(), exitClean)
 	}
-	if got := stopped(t.Context(), log, errLost); got != exitFailure {
-		t.Errorf("stopped(a failure) = %d, want %d", got, exitFailure)
-	}
-	recs := recordsOf(out.String(), "serve failed")
-	if len(recs) != 1 || recs[0]["error"] != errLost.Error() || recs[0]["level"] != "ERROR" {
-		t.Errorf("records %q, want serve failed with the error", out.String())
+	const want = `{"level":"ERROR","msg":"serve failed","error":"output lost"}` + "\n"
+	if got := stopped(ctx, log, errLost); got != exitFailure || untimed(out.String()) != want {
+		t.Errorf("stopped(a failure) = %d, records %q, want %d and %q", got, out.String(), exitFailure, want)
 	}
 }
 
 // TestLevelOfWritesDebugWhenAsked writes a debug record through the logger of each
 // level: only the debug one keeps it.
 func TestLevelOfWritesDebugWhenAsked(t *testing.T) {
-	for debug, want := range map[bool]int{false: 0, true: 1} {
+	for _, debug := range []bool{false, true} {
 		var out strings.Builder
 		newLogger(&out, levelOf(&config.ServerConfig{Debug: debug})).LogAttrs(t.Context(), slog.LevelDebug, "kept")
-		if got := len(recordsOf(out.String(), "kept")); got != want {
-			t.Errorf("newLogger(debug %v) wrote %d debug records, want %d", debug, got, want)
+		if got := out.Len() != 0; got != debug {
+			t.Errorf("newLogger(debug %v) wrote %q, want the debug record %v", debug, out.String(), debug)
 		}
 	}
 }
 
-// childCommand returns the test binary as a command that runs main with args and
-// writes its counters into the folder of the parent's, and the output it writes.
-func childCommand(t *testing.T, args ...string) (child *exec.Cmd, out *output) {
+// childCommand returns the test binary as a command that runs main with args for
+// awaitBound at most and writes its counters into the folder of the parent's, and its
+// two outputs.
+func childCommand(t *testing.T, args ...string) (child *exec.Cmd, stdout, stderr *output) {
 	t.Helper()
-	child = exec.CommandContext(t.Context(), os.Args[0], args...) //nolint:gosec // the test binary runs itself
+	ctx, cancel := context.WithTimeout(t.Context(), awaitBound)
+	t.Cleanup(cancel)
+	child = exec.CommandContext(ctx, os.Args[0], args...) //nolint:gosec // the test binary runs itself
 	child.Env = append(os.Environ(), runMainEnv+"=1")
 	if dir := flag.Lookup("test.gocoverdir"); dir != nil && dir.Value.String() != "" {
 		child.Env = append(child.Env, "GOCOVERDIR="+dir.Value.String())
 	}
-	out = new(output)
-	child.Stdout, child.Stderr = out, out
-	return child, out
+	stdout, stderr = newOutput(), newOutput()
+	child.Stdout, child.Stderr = stdout, stderr
+	return child, stdout, stderr
 }
 
-// TestMainStopsOnSignal runs main in a child process: SIGTERM stops it, with the
-// signal as the cause, and it exits 0.
+// TestMainStopsOnSignal runs main in a child process: SIGINT and SIGTERM each stop it,
+// with the signal as the cause of its last record, and it exits 0.
 func TestMainStopsOnSignal(t *testing.T) {
-	setEnvironment(t, freeAddress(t), nil)
-	child, out := childCommand(t)
-	if err := child.Start(); err != nil {
-		t.Fatalf("start main = %v, want nil", err)
-	}
-	if !out.await("serving") {
-		t.Errorf("main wrote %q, want a serving record", out.String())
-	}
-	if err := child.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("Signal(SIGTERM) = %v, want nil", err)
-	}
-	err := child.Wait()
-	stopping := recordsOf(out.String(), "stopping")
-	if err != nil || len(stopping) != 1 || stopping[0]["cause"] != "terminated signal received" {
-		t.Fatalf("main after SIGTERM = %v, output %q; want exit 0 and a stopping record of SIGTERM", err,
-			out.String())
+	for sig, cause := range map[os.Signal]string{
+		syscall.SIGINT: "interrupt signal received", syscall.SIGTERM: "terminated signal received",
+	} {
+		setEnvironment(t, freeAddress(t, "127.0.0.1:0"), nil)
+		child, stdout, stderr := childCommand(t)
+		if err := child.Start(); err != nil {
+			t.Fatalf("start main = %v, want nil", err)
+		}
+		stdout.await(t, `"msg":"serving"`)
+		if err := child.Process.Signal(sig); err != nil {
+			t.Fatalf("Signal(%v) = %v, want nil", sig, err)
+		}
+		err := child.Wait()
+		last := `{"level":"INFO","msg":"stopping","cause":"` + cause + `"}` + "\n"
+		if err != nil || !strings.HasSuffix(stdout.String(), last) || stderr.String() != "" {
+			t.Errorf("main after %v = %v, stdout %q, stderr %q, want exit 0 and %q last", sig, err, stdout.String(),
+				stderr.String(), last)
+		}
 	}
 }
 
-// TestMainExitsWithTheStatusOfRun runs main in a child process: 0 for -version, 2 for
-// a configuration to fix.
+// TestMainExitsWithTheStatusOfRun runs main in a child process: 0 and the version on
+// stdout for -version, 2 and one record on stderr for a configuration to fix.
 func TestMainExitsWithTheStatusOfRun(t *testing.T) {
 	setEnvironment(t, "0.0.0.0:8443", nil)
-	for _, tc := range []struct {
-		args []string
-		want int
-	}{
-		{args: []string{"-version"}, want: exitClean},
-		{want: exitInvalid},
-	} {
-		child, out := childCommand(t, tc.args...)
-		err := child.Run()
-		code := 0
-		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-			code = exit.ExitCode()
-		}
-		if code != tc.want {
-			t.Errorf("main %q = %v, output %q; want exit %d", tc.args, err, out.String(), tc.want)
-		}
+	child, stdout, stderr := childCommand(t, "-version")
+	want := "dev (go=" + runtime.Version() + ")\n"
+	if err := child.Run(); err != nil || stdout.String() != want || stderr.String() != "" {
+		t.Errorf("main -version = %v, stdout %q, stderr %q, want exit 0 and %q", err, stdout.String(), stderr.String(),
+			want)
+	}
+	child, stdout, stderr = childCommand(t)
+	exit, ok := errors.AsType[*exec.ExitError](child.Run())
+	if !ok || exit.ExitCode() != exitInvalid || stdout.String() != "" ||
+		!strings.HasPrefix(stderr.String(), `{"level":"ERROR","msg":"invalid configuration",`) {
+		t.Errorf("main = %v, stdout %q, stderr %q, want exit %d and the refusal", exit, stdout.String(),
+			stderr.String(), exitInvalid)
 	}
 }
 
@@ -857,26 +863,28 @@ func TestMainDocumentsTheExitStatuses(t *testing.T) {
 	}
 }
 
-// writtenRecords returns, sorted, the message of every record of the production files.
+// writtenRecords returns, sorted, the level and message of every record of the
+// production files.
 func writtenRecords(t *testing.T) []string {
 	t.Helper()
-	var messages []string
+	var records []string
 	for _, f := range productionFiles(t) {
 		ast.Inspect(f, func(n ast.Node) bool {
 			if call, ok := n.(*ast.CallExpr); ok {
-				if message, isRecord := recordOf(t, call); isRecord {
-					messages = append(messages, message)
+				if record, isRecord := recordOf(t, call); isRecord {
+					records = append(records, record)
 				}
 			}
 			return true
 		})
 	}
-	slices.Sort(messages)
-	return slices.Compact(messages)
+	slices.Sort(records)
+	return slices.Compact(records)
 }
 
-// recordOf returns the message of call when it is a LogAttrs call, which passes the
-// message as a string literal after the context and the level.
+// recordOf returns the level and the message of call when it is a LogAttrs call, which
+// passes them after the context: the word of a level of slog, or the variable that
+// holds the level, and a string literal.
 func recordOf(t *testing.T, call *ast.CallExpr) (string, bool) {
 	t.Helper()
 	if sel, ok := call.Fun.(*ast.SelectorExpr); !ok || sel.Sel.Name != "LogAttrs" {
@@ -890,16 +898,23 @@ func recordOf(t *testing.T, call *ast.CallExpr) (string, bool) {
 	if err != nil {
 		t.Fatalf("unquote %s = %v, want nil", lit.Value, err)
 	}
-	return message, true
+	level := strings.ToLower(strings.TrimPrefix(types.ExprString(call.Args[1]), "slog.Level"))
+	return level + " " + message, true
 }
 
 // TestMainDocumentsEveryRecord pins README's Logs table to the records the production
-// files write, one row per message.
+// files write, one row per message with its level, or its levels after one another.
 func TestMainDocumentsEveryRecord(t *testing.T) {
 	rows := tableRows(markdownSection(t, "README.md", "## Logs"))
 	documented := make([]string, 0, len(rows))
 	for _, row := range rows {
-		documented = append(documented, codeSpans(row[1])...)
+		level := row[0]
+		if strings.Contains(level, ";") {
+			level = "level"
+		}
+		for _, message := range codeSpans(row[1]) {
+			documented = append(documented, level+" "+message)
+		}
 	}
 	slices.Sort(documented)
 	if written := writtenRecords(t); !slices.Equal(documented, written) {

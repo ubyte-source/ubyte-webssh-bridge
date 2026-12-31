@@ -53,7 +53,7 @@ type bridgeFields struct {
 	Text        string         `json:"text"`
 	Name        string         `json:"name"`
 	Instruction string         `json:"instruction"`
-	Data        string         `json:"data"`
+	Data        []byte         `json:"data"`
 	Signal      string         `json:"signal"`
 	Prompts     []promptFields `json:"prompts"`
 	ID          uint32         `json:"id"`

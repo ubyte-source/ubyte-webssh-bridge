@@ -46,15 +46,15 @@ func TestFilesHoldsThePublicTree(t *testing.T) {
 }
 
 // The markup that would run or style the page from index.html itself: a script tag
-// without src, a style attribute and an event attribute.
+// without src, a style tag, a style attribute and an event attribute.
 var (
 	scriptTag      = regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	scriptSource   = regexp.MustCompile(`(?i)\ssrc\s*=`)
-	inlineHandlers = regexp.MustCompile(`(?i)\s(style|on[a-z]+)\s*=`)
+	inlineHandlers = regexp.MustCompile(`(?i)<style\b|\s(style|on[a-z]+)\s*=`)
 )
 
-// inlineCode returns the inline code of markup: each script tag without src, and each
-// style or event attribute.
+// inlineCode returns the inline code of markup: each script tag without src, each style
+// tag, and each style or event attribute.
 func inlineCode(markup string) []string {
 	var found []string
 	for _, tag := range scriptTag.FindAllString(markup, -1) {
@@ -66,18 +66,18 @@ func inlineCode(markup string) []string {
 }
 
 // TestFilesIndexRunsNoInlineCode reads the embedded index.html: every script has a
-// src, and no element carries a style or an event attribute.
+// src, no element is a style and none carries a style or an event attribute.
 func TestFilesIndexRunsNoInlineCode(t *testing.T) {
 	index, err := fs.ReadFile(Files(), path.Join(Root, "index.html"))
 	if err != nil {
 		t.Fatalf("read index.html = %v, want nil", err)
 	}
 	if found := inlineCode(string(index)); len(found) > 0 {
-		t.Errorf("index.html holds %q, want no inline script, style or event attribute", found)
+		t.Errorf("index.html holds %q, want no inline script, inline style or event attribute", found)
 	}
 	for _, sample := range []string{
 		`<script>alert(1)</script>`, `<script type="module">x()</script>`, `<div style="color:red">`,
-		`<body onload="x()">`, `<img src=x onerror=y>`,
+		`<body onload="x()">`, `<img src=x onerror=y>`, `<style>body{}</style>`,
 	} {
 		if len(inlineCode(sample)) != 1 {
 			t.Errorf("inlineCode(%q) = %q, want one finding", sample, inlineCode(sample))

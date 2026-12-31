@@ -688,3 +688,34 @@ func discardInput(d *device, ch ssh.Channel) {
 	_, err := io.Copy(io.Discard, ch)
 	d.note(errors.Join(err, ch.Close()))
 }
+
+// heldContext is a context without an end that counts the functions held for it, one
+// for each context derived from it and not released.
+type heldContext struct {
+	done chan struct{}
+	held atomic.Int64
+}
+
+// newHeldContext returns a context that nothing is derived from.
+func newHeldContext() *heldContext { return &heldContext{done: make(chan struct{})} }
+
+// Deadline returns none.
+func (*heldContext) Deadline() (deadline time.Time, ok bool) { return time.Time{}, false }
+
+// Done returns the channel that stays open.
+func (h *heldContext) Done() <-chan struct{} { return h.done }
+
+// Err returns nil.
+func (*heldContext) Err() error { return nil }
+
+// Value finds nothing.
+func (*heldContext) Value(any) any { return nil }
+
+// AfterFunc counts a function until stop is called.
+func (h *heldContext) AfterFunc(func()) (stop func() bool) {
+	h.held.Add(1)
+	return func() bool {
+		h.held.Add(-1)
+		return true
+	}
+}

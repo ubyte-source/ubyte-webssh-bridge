@@ -23,7 +23,7 @@ func TestShellResize(t *testing.T) {
 		<-stop
 		d.exitWith(0)(ch)
 	}
-	shell := openShell(t, d)
+	shell := openShell(t, d, io.Discard)
 	if err := shell.Resize(protocol.Size{Cols: 132, Rows: 43}); err != nil {
 		t.Fatalf("Resize: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestShellWriteIntact(t *testing.T) {
 		}
 		d.exitWith(status)(ch)
 	}
-	shell := openShell(t, d)
+	shell := openShell(t, d, io.Discard)
 	if err := shell.Write(t.Context(), input); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
@@ -66,13 +66,26 @@ func TestShellWriteIntact(t *testing.T) {
 	}
 }
 
+// failedShell returns a shell that run played, on a connection that then ended by
+// errno.
+func failedShell(t *testing.T, errno syscall.Errno, run func(d *device, ch ssh.Channel)) *Shell {
+	t.Helper()
+	d := newDevice(t)
+	ran := make(chan struct{})
+	d.run = func(ch ssh.Channel) {
+		run(d, ch)
+		close(ran)
+	}
+	shell := openShell(t, d, io.Discard)
+	<-ran
+	d.note(pipeOf(t, shell.client).end.close(readError(errno)))
+	return shell
+}
+
 // TestShellWriteConnectionFailed writes once a TCP keep-alive timed out under the
 // shell: Wait reports ErrTargetLost, and the write drops its bytes.
 func TestShellWriteConnectionFailed(t *testing.T) {
-	d := newDevice(t)
-	d.run = func(ssh.Channel) {}
-	shell := openShell(t, d)
-	d.note(pipeOf(t, shell).end.close(readError(syscall.ETIMEDOUT)))
+	shell := failedShell(t, syscall.ETIMEDOUT, func(*device, ssh.Channel) {})
 	if _, err := shell.Wait(); !errors.Is(err, ErrTargetLost) {
 		t.Fatalf("Wait error = %v, want ErrTargetLost", err)
 	}
@@ -81,34 +94,27 @@ func TestShellWriteConnectionFailed(t *testing.T) {
 	}
 }
 
-// pipeOf returns the bridge's end of the in-memory connection of shell.
-func pipeOf(t *testing.T, shell *Shell) *memConn {
-	t.Helper()
-	conn, ok := shell.client.conn.Conn.(*memConn)
-	if !ok {
-		t.Fatal("the shell's connection is no memConn")
-	}
-	return conn
-}
-
 // TestShellWriteEndedByContext writes to a device whose SSH stack stops: it takes no
 // byte, so it grants the channel no room and answers no close; the end of ctx ends the
-// write all the same, by closing the connection.
+// write all the same, by closing the connection, which ends the shell.
 func TestShellWriteEndedByContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newDevice(t)
 		d.run = func(ssh.Channel) {}
-		shell := openShell(t, d)
-		pipeOf(t, shell).frozen.Store(true)
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		shell := openShell(t, d, io.Discard)
+		pipeOf(t, shell.client).frozen.Store(true)
+		ctx, cancel := context.WithTimeoutCause(t.Context(), 5*time.Minute, errPageGone)
 		defer cancel()
 		start := time.Now()
 		err := shell.Write(ctx, make([]byte, 8<<20))
-		if !errors.Is(err, ErrTargetLost) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Write error = %v, want ErrTargetLost by the deadline", err)
+		if !errors.Is(err, ErrTargetLost) || !errors.Is(err, errPageGone) {
+			t.Errorf("Write error = %v, want ErrTargetLost by the cause of the end", err)
 		}
 		if got := time.Since(start); got != 5*time.Minute {
 			t.Errorf("Write returned after %v, want 5m0s", got)
+		}
+		if _, err := shell.Wait(); !errors.Is(err, ErrTargetLost) {
+			t.Errorf("Wait error = %v, want ErrTargetLost", err)
 		}
 	})
 }
@@ -138,7 +144,7 @@ func TestShellWait(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			d := newDevice(t)
 			d.run = func(ch ssh.Channel) { c.run(d, ch) }
-			exit, err := openShell(t, d).Wait()
+			exit, err := openShell(t, d, io.Discard).Wait()
 			if err != nil || exit != c.want {
 				t.Errorf("Wait = %+v, %v, want %+v", exit, err, c.want)
 			}
@@ -146,48 +152,54 @@ func TestShellWait(t *testing.T) {
 	}
 }
 
-// TestShellWaitConnectionReset resets the connection of a shell that sent no exit
-// status, after the device closed the channel or while it is open: either way the shell
-// ended without status.
-func TestShellWaitConnectionReset(t *testing.T) {
-	cases := []struct {
-		name string
-		run  func(d *device, ch ssh.Channel)
-	}{
-		{"the channel closed first", func(d *device, ch ssh.Channel) { d.note(ch.Close()) }},
-		{"the channel open", func(*device, ssh.Channel) {}},
+// TestShellWaitOutputFails waits for a shell that exits 0 while its output reaches
+// nobody: that is no clean end, and the error is the one of the writer.
+func TestShellWaitOutputFails(t *testing.T) {
+	reader, out := io.Pipe()
+	d := newDevice(t)
+	d.note(reader.CloseWithError(errPageGone))
+	d.run = func(ch ssh.Channel) {
+		_, err := io.WriteString(ch, "output")
+		d.note(err)
+		d.exitWith(0)(ch)
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			d := newDevice(t)
-			ran := make(chan struct{})
-			d.run = func(ch ssh.Channel) {
-				c.run(d, ch)
-				close(ran)
-			}
-			shell := openShell(t, d)
-			<-ran
-			d.note(pipeOf(t, shell).end.close(readError(syscall.ECONNRESET)))
-			if exit, err := shell.Wait(); err != nil || exit != (protocol.Exit{}) {
-				t.Errorf("Wait = %+v, %v, want an exit without status", exit, err)
-			}
-		})
+	if exit, err := openShell(t, d, out).Wait(); !errors.Is(err, errPageGone) {
+		t.Errorf("Wait = %+v, %v, want the writer's error", exit, err)
 	}
 }
 
-// TestShellWaitConnectionFailed ends the connection by a TCP keep-alive that timed out,
-// under a shell that sent no exit status: Wait returns ErrTargetLost.
+// TestShellWaitConnectionReset resets the connection of a shell that sent no exit
+// status, after the device closed the channel and while it is open: either way the
+// shell ended without status.
+func TestShellWaitConnectionReset(t *testing.T) {
+	for _, run := range []func(d *device, ch ssh.Channel){
+		func(d *device, ch ssh.Channel) { d.note(ch.Close()) },
+		func(*device, ssh.Channel) {},
+	} {
+		shell := failedShell(t, syscall.ECONNRESET, run)
+		if exit, err := shell.Wait(); err != nil || exit != (protocol.Exit{}) {
+			t.Errorf("Wait = %+v, %v, want an exit without status", exit, err)
+		}
+	}
+}
+
+// TestShellWaitConnectionFailed ends the connection by a TCP keep-alive that timed out:
+// Wait returns ErrTargetLost under a shell that sent no exit status, else that status.
 func TestShellWaitConnectionFailed(t *testing.T) {
-	d := newDevice(t)
-	d.run = func(ssh.Channel) {}
-	shell := openShell(t, d)
-	d.note(pipeOf(t, shell).end.close(readError(syscall.ETIMEDOUT)))
+	shell := failedShell(t, syscall.ETIMEDOUT, func(*device, ssh.Channel) {})
 	var missing *ssh.ExitMissingError
 	if _, err := shell.Wait(); !errors.Is(err, ErrTargetLost) || !errors.As(err, &missing) {
-		t.Fatalf("Wait error = %v, want ErrTargetLost wrapping the missing exit", err)
+		t.Errorf("Wait error = %v, want ErrTargetLost wrapping the missing exit", err)
 	}
 	if err := shell.client.Close(); !errors.Is(err, io.ErrClosedPipe) {
 		t.Errorf("Client.Close of a failed connection error = %v, want io.ErrClosedPipe", err)
+	}
+	shell = failedShell(t, syscall.ETIMEDOUT, func(d *device, ch ssh.Channel) {
+		_, err := ch.SendRequest("exit-status", false, []byte{0, 0, 0, 3})
+		d.note(err)
+	})
+	if exit, err := shell.Wait(); err != nil || exit != (protocol.Exit{Status: 3, HasStatus: true}) {
+		t.Errorf("Wait after the status 3 = %+v, %v, want that status", exit, err)
 	}
 }
 
@@ -208,7 +220,7 @@ func TestShellWaitHostKeyChanged(t *testing.T) {
 		}
 		d.note(errors.Join(err, ch.Close()))
 	}
-	shell := openShell(t, d)
+	shell := openShell(t, d, io.Discard)
 	close(started)
 	if _, err := shell.Wait(); !errors.Is(err, ErrTargetLost) {
 		t.Fatalf("Wait error = %v, want ErrTargetLost", err)

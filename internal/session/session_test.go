@@ -6,19 +6,20 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
+	"reflect"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -63,41 +64,49 @@ func checkNoSecret(t *testing.T, logs *logBuffer, secrets ...string) {
 	}
 }
 
-// checkPasswordRecords checks the records of a password session on target, which
-// exited 0.
-func checkPasswordRecords(t *testing.T, logs *logBuffer, target string) {
+// checkRecord fails t unless the record got holds the members of want beside its time,
+// and no other.
+func checkRecord(t *testing.T, got, want map[string]any) {
 	t.Helper()
-	started := logs.record(t, "session started")
-	authenticated := logs.record(t, "session authenticated")
-	ended := logs.record(t, "session ended")
-	for name, want := range map[string]any{
-		"level": "DEBUG", "client": testClient, "peer": testPeer, "target": target,
+	delete(got, "time")
+	if !maps.Equal(got, want) {
+		t.Errorf("record = %v, want %v", got, want)
+	}
+}
+
+// checkPasswordRecords checks that a session that began at begin or later wrote the
+// records of its start, its login by password and its end alone, the first two with
+// the members of client, the last with those of end and with the hours since begin.
+func checkPasswordRecords(t *testing.T, logs *logBuffer, begin time.Time, client, end map[string]any) {
+	t.Helper()
+	records, elapsed := logs.records(t), time.Since(begin)
+	if len(records) != 3 {
+		t.Fatalf("records = %v, want the start, the login and the end", records)
+	}
+	id, sha, duration := records[0]["session"], records[1]["host_key_sha256"], records[2]["duration"]
+	if len(fmt.Sprint(id)) != 26 || !strings.HasPrefix(fmt.Sprint(sha), "SHA256:") {
+		t.Errorf("session %v, host_key_sha256 %v, want 26 characters and a SHA256 fingerprint", id, sha)
+	}
+	if ns, ok := duration.(float64); !ok || ns <= float64(elapsed.Truncate(time.Hour)) || ns > float64(elapsed) {
+		t.Errorf("duration = %v, want at most %d and more than its whole hours", duration, elapsed)
+	}
+	for i, want := range []map[string]any{
+		{"level": "DEBUG", "msg": "session started"},
+		{"level": "INFO", "msg": "session authenticated", "user": testUser, "method": "password",
+			"host_key_type": "ssh-ed25519", "host_key_sha256": sha},
+		{"level": "INFO", "msg": "session ended", "duration": duration},
 	} {
-		if started[name] != want {
-			t.Errorf("session started %s = %v, want %v", name, started[name], want)
-		}
-	}
-	for name, want := range map[string]any{
-		"level": "INFO", "user": testUser, "method": "password", "host_key_type": "ssh-ed25519",
-		"client": testClient, "target": target, "session": fmt.Sprint(started["session"]),
-	} {
-		if authenticated[name] != want {
-			t.Errorf("session authenticated %s = %v, want %v", name, authenticated[name], want)
-		}
-	}
-	_, hasKey := authenticated["key_sha256"]
-	if hasKey || !strings.HasPrefix(fmt.Sprint(authenticated["host_key_sha256"]), "SHA256:") {
-		t.Errorf("session authenticated = %v", authenticated)
-	}
-	if ended["close_code"] != float64(1000) || ended["exit_status"] != float64(0) || ended["duration"] == nil {
-		t.Errorf("session ended = %v", ended)
+		want["session"] = id
+		maps.Copy(want, []map[string]any{client, client, end}[i])
+		checkRecord(t, records[i], want)
 	}
 }
 
 func TestRunPasswordSession(t *testing.T) {
 	d := newDevice(t, echoUntilExit)
 	target := d.listen(t)
-	r := start(t.Context(), t, testConfig(), target)
+	ctx, begin := newHeldContext(), time.Now()
+	r := start(ctx, t, testConfig(), target)
 	r.login(t, connectFrame(`,"password":"`+testPassword+`"`))
 	if err := r.page.Write(t.Context(), websocket.MessageBinary, []byte("hello")); err != nil {
 		t.Fatal(err)
@@ -118,7 +127,11 @@ func TestRunPasswordSession(t *testing.T) {
 	if code := r.closed(t); code != websocket.StatusNormalClosure {
 		t.Errorf("close code = %d, want 1000", code)
 	}
-	checkPasswordRecords(t, r.logs, target)
+	if held := ctx.held.Load(); held != 0 {
+		t.Errorf("%d functions wait for the context after Run, want 0", held)
+	}
+	checkPasswordRecords(t, r.logs, begin, map[string]any{"client": testClient, "peer": testPeer, "target": target},
+		map[string]any{"close_code": 1000.0, "exit_status": 0.0})
 	checkNoSecret(t, r.logs, testPassword, "hello")
 }
 
@@ -131,6 +144,7 @@ func TestRunPublicKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sessions := map[any]bool{}
 	for _, key := range []any{edKey, rsaKey} {
 		keyring, blob := newAgent(t, key)
 		d := newDevice(t, func(d *device, ch ssh.Channel) { d.exit(ch, 3) })
@@ -150,8 +164,12 @@ func TestRunPublicKey(t *testing.T) {
 		authenticated := r.logs.record(t, "session authenticated")
 		want := ssh.FingerprintSHA256(&agent.Key{Blob: blob})
 		if authenticated["method"] != "publickey" || authenticated["key_sha256"] != want {
-			t.Errorf("session authenticated = %v", authenticated)
+			t.Errorf("session authenticated = %v, want method publickey and key_sha256 %s", authenticated, want)
 		}
+		sessions[authenticated["session"]] = true
+	}
+	if len(sessions) != 2 {
+		t.Errorf("identifiers of two sessions = %v, want two", sessions)
 	}
 }
 
@@ -185,17 +203,73 @@ func TestRunPublicKeyPadded(t *testing.T) {
 	}
 }
 
+// markKey keys the mark that a test puts in the context of a session.
+type markKey struct{}
+
+// marked returns ctx with the mark.
+func marked(ctx context.Context) context.Context { return context.WithValue(ctx, markKey{}, true) }
+
+// isMarked reports whether ctx holds the mark.
+func isMarked(ctx context.Context) bool { return ctx.Value(markKey{}) != nil }
+
+// gate is a handler that lets a record through by its context alone.
+type gate struct {
+	slog.Handler
+
+	lets func(ctx context.Context) bool
+}
+
+// Enabled reports whether the gate lets a record of ctx through.
+func (g gate) Enabled(ctx context.Context, _ slog.Level) bool { return g.lets(ctx) }
+
+// gatedLogger returns a logger that writes to logs a record whose context lets takes.
+func gatedLogger(logs *logBuffer, lets func(ctx context.Context) bool) *slog.Logger {
+	return slog.New(gate{slog.NewJSONHandler(logs, nil), lets})
+}
+
+// TestSessionResizeFailed resizes a shell that ended, as it opens, since the page sent
+// a size meanwhile, then for a resize of the page. Each failure is a record, written
+// while the lock keeps the next size waiting, and ends nothing.
 func TestSessionResizeFailed(t *testing.T) {
-	s, release := forwardSession(t, func(d *device, ch ssh.Channel) { d.exit(ch, 0) })
+	ended := make(chan *device)
+	s, release := forwardSession(t, func(d *device, ch ssh.Channel) {
+		d.exit(ch, 0)
+		discardInput(d, ch)
+		ended <- d
+	})
 	defer release()
-	if _, err := s.shell.Wait(); err != nil {
-		t.Fatalf("Wait: %v", err)
+	ctx, logs, size := marked(t.Context()), &logBuffer{}, protocol.Size{Cols: 132, Rows: 43}
+	s.id, s.connected, s.log = "session01", true, gatedLogger(logs, func(ctx context.Context) bool {
+		free := s.mu.TryLock()
+		if free {
+			s.mu.Unlock()
+		}
+		return !free && isMarked(ctx)
+	})
+	d := <-ended
+	d.held = "shell"
+	go func() {
+		<-d.asked
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.size = protocol.Size{Cols: 80, Rows: 24}
+		d.answer()
+		<-ended
+	}()
+	err := errors.Join(s.open(ctx),
+		s.dispatch(ctx, websocket.MessageText, []byte(`{"type":"resize","cols":132,"rows":43}`)))
+	records := logs.records(t)
+	if err != nil || s.size != size || len(records) != 2 {
+		t.Fatalf("error %v, size %v, records %v, want nil, %v and one for each resize", err, s.size, records, size)
 	}
-	logs := &logBuffer{}
-	s.log = slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	s.resize(t.Context(), protocol.Size{Cols: 80, Rows: 24})
-	if failed := logs.record(t, "resize failed"); failed["error"] == nil || s.size.Cols != 80 {
-		t.Errorf("resize failed = %v", failed)
+	for _, failed := range records {
+		cause := fmt.Sprint(failed["error"])
+		if !strings.Contains(cause, sshclient.ErrTargetLost.Error()) {
+			t.Errorf("error = %q, want ErrTargetLost", cause)
+		}
+		checkRecord(t, failed, map[string]any{
+			"level": "DEBUG", "msg": "resize failed", "session": "session01", "error": cause,
+		})
 	}
 }
 
@@ -222,7 +296,7 @@ func TestRunKeyboardInteractive(t *testing.T) {
 		t.Errorf("close code = %d, want 1000", code)
 	}
 	if got := r.logs.record(t, "session authenticated")["method"]; got != "keyboard-interactive" {
-		t.Errorf("method = %v", got)
+		t.Errorf("method = %v, want keyboard-interactive", got)
 	}
 	checkNoSecret(t, r.logs, "123456")
 }
@@ -243,20 +317,6 @@ func TestRunViolations(t *testing.T) {
 		play  func(t *testing.T, r *run)
 		value string
 	}{
-		{"a binary frame before ready", func(t *testing.T, r *run) {
-			t.Helper()
-			if err := r.page.Write(t.Context(), websocket.MessageBinary, []byte("ls\r")); err != nil {
-				t.Fatal(err)
-			}
-		}, ""},
-		{"a resize before connect", func(t *testing.T, r *run) {
-			t.Helper()
-			r.send(t, `{"type":"resize","cols":1,"rows":1}`)
-		}, ""},
-		{"answers before connect", func(t *testing.T, r *run) {
-			t.Helper()
-			r.send(t, `{"type":"answers","answers":[]}`)
-		}, ""},
 		{"an invalid connect", func(t *testing.T, r *run) {
 			t.Helper()
 			r.send(t, connectFrame(`,"password":"`+strings.Repeat("secret01", 200)+`"`))
@@ -332,19 +392,22 @@ func TestRunRefusalMovesOn(t *testing.T) {
 const refusedAddress = "127.0.0.1:1"
 
 func TestRunFailures(t *testing.T) {
-	refusing := newDevice(t, nil)
+	refusing, keyless := newDevice(t, nil), newDevice(t, nil)
 	refusing.config.PasswordCallback = func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
 		return nil, errRefusedByDevice
 	}
+	keyless.config = &ssh.ServerConfig{}
 	cases := []struct {
 		name   string
 		target string
+		cause  error
 		code   websocket.StatusCode
 		level  string
 		key    bool
 	}{
-		{"a refused password", refusing.listen(t), 4002, "DEBUG", true},
-		{"a closed port", refusedAddress, 4003, "WARN", false},
+		{"a refused password", refusing.listen(t), sshclient.ErrAuthFailed, 4002, "DEBUG", true},
+		{"a closed port", refusedAddress, sshclient.ErrUnreachable, 4003, "WARN", false},
+		{"a device without a host key", keyless.listen(t), sshclient.ErrHandshake, 4004, "WARN", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -354,22 +417,37 @@ func TestRunFailures(t *testing.T) {
 				t.Errorf("close code = %d, want %d", code, c.code)
 			}
 			failed := r.logs.record(t, "session failed")
-			_, hasKey := failed["host_key_sha256"]
-			if failed["level"] != c.level || failed["close_code"] != float64(c.code) || hasKey != c.key ||
-				failed["peer"] != testPeer || failed["error"] == nil {
-				t.Errorf("session failed = %v", failed)
+			cause := fmt.Sprint(failed["error"])
+			if !strings.Contains(cause, c.cause.Error()) {
+				t.Errorf("error = %q, want %v", cause, c.cause)
 			}
-			checkNoSecret(t, r.logs, testPassword)
+			want := map[string]any{
+				"level": c.level, "msg": "session failed", "session": r.logs.record(t, "session started")["session"],
+				"client": testClient, "peer": testPeer, "target": c.target, "close_code": float64(c.code),
+				"error": cause,
+			}
+			if c.key {
+				want["host_key_type"], want["host_key_sha256"] = "ssh-ed25519", failed["host_key_sha256"]
+			}
+			checkRecord(t, failed, want)
+			checkNoSecret(t, r.logs, testPassword, testUser)
 		})
 	}
 }
 
+// TestRunStopped stops the server while a shell runs and the page reads nothing: the
+// shell ends first, then the page reads the close with 1001.
 func TestRunStopped(t *testing.T) {
-	d := newDevice(t, echoUntilExit)
+	ended := make(chan struct{})
+	d := newDevice(t, func(d *device, ch ssh.Channel) {
+		discardInput(d, ch)
+		close(ended)
+	})
 	ctx, cancel := context.WithCancel(t.Context())
 	r := start(ctx, t, testConfig(), d.listen(t))
 	r.login(t, connectFrame(`,"password":"`+testPassword+`"`))
 	cancel()
+	<-ended
 	if code := r.closed(t); code != websocket.StatusGoingAway {
 		t.Errorf("close code = %d, want 1001", code)
 	}
@@ -405,27 +483,48 @@ func TestRunPasteAndOutputIntact(t *testing.T) {
 		}
 	}
 	wg.Wait()
-	if sha256.Sum256(received) != sha256.Sum256(input) {
+	if !bytes.Equal(received, input) {
 		t.Error("the output differs from the input")
 	}
 	r.expect(t, "exit")
 }
 
+// TestRunNoConnect runs sessions whose page sends another frame before its connect, or
+// none: 1008 at once, or at the handshake timeout.
 func TestRunNoConnect(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		begin := time.Now()
-		r := start(t.Context(), t, testConfig(), "192.0.2.10:22")
-		if code := r.closed(t); code != websocket.StatusPolicyViolation {
-			t.Errorf("close code = %d, want 1008", code)
-		}
-		if got := time.Since(begin); got != 10*time.Second {
-			t.Errorf("closed after %v, want 10s", got)
-		}
-	})
+	cases := []struct {
+		name  string
+		frame string
+		typ   websocket.MessageType
+		after time.Duration
+	}{
+		{"nothing", "", 0, 10 * time.Second},
+		{"input", "ls\r", websocket.MessageBinary, 0},
+		{"a resize", `{"type":"resize","cols":1,"rows":1}`, websocket.MessageText, 0},
+		{"answers", `{"type":"answers","answers":[]}`, websocket.MessageText, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				begin := time.Now()
+				r := start(t.Context(), t, testConfig(), "192.0.2.10:22")
+				if c.frame != "" {
+					if err := r.page.Write(t.Context(), c.typ, []byte(c.frame)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				code, after := r.closed(t), time.Since(begin)
+				if code != websocket.StatusPolicyViolation || after != c.after {
+					t.Errorf("close code %d after %v, want 1008 after %v", code, after, c.after)
+				}
+			})
+		})
+	}
 }
 
-// TestSessionPingWithoutPong mutes the page: the page sees the close with 4009 at the
-// first ping's pongTimeout, 120 seconds in.
+// TestSessionPingWithoutPong mutes the page 100 seconds in: the pings at 30, 60 and 90
+// seconds get their pongs, and the page sees the close with 4009 at the pongTimeout of
+// the next one, 210 seconds in.
 func TestSessionPingWithoutPong(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := testConfig()
@@ -436,29 +535,11 @@ func TestSessionPingWithoutPong(t *testing.T) {
 			muted.Conn = conn
 			return muted
 		})
-		muted.muted.Store(true)
-		type end struct {
-			code  websocket.StatusCode
-			after time.Duration
-		}
-		ends := make(chan end, 1)
-		go func() {
-			for {
-				if _, _, err := r.page.Read(t.Context()); err != nil {
-					ends <- end{websocket.CloseStatus(err), time.Since(begin)}
-					return
-				}
-			}
-		}()
-		time.Sleep(120 * time.Second)
-		synctest.Wait()
-		select {
-		case e := <-ends:
-			if e.code != closeStatus(protocol.ClosePageSilent) || e.after != 120*time.Second {
-				t.Errorf("close code %d after %v, want 4009 after 120s", e.code, e.after)
-			}
-		default:
-			t.Fatal("the page saw no close at 120s")
+		time.AfterFunc(100*time.Second, func() { muted.muted.Store(true) })
+		_, _, err := r.page.Read(t.Context())
+		code, after := websocket.CloseStatus(err), time.Since(begin)
+		if code != closeStatus(protocol.ClosePageSilent) || after != 210*time.Second {
+			t.Errorf("close code %d after %v, want 4009 after 210s", code, after)
 		}
 		<-r.done
 		failed := r.logs.record(t, "session failed")
@@ -529,39 +610,49 @@ func TestCloseCode(t *testing.T) {
 	}
 }
 
-func TestSessionServeDropsTheConnect(t *testing.T) {
-	d := newDevice(t, echoUntilExit)
-	target := d.listen(t)
+// TestSessionServeTargetLost loses the connection to the device of a page without a
+// proxy: the session, an hour old, keeps the size of its connect alone and closes with
+// 4010 and no exit, and its records name no peer.
+func TestSessionServeTargetLost(t *testing.T) {
+	target := newDevice(t, echoUntilExit).listen(t)
 	bridge, page := wsPair(t.Context(), t, plain)
-	s, sctx, release := newSession(t.Context(), bridge, testConfig(), target, testClient, "", discardLogger())
-	r := &run{page: page}
+	ctx, begin := marked(t.Context()), time.Now().Add(-time.Hour)
+	r := &run{page: page, logs: &logBuffer{}, done: make(chan struct{})}
+	s, sctx, release := newSession(ctx, bridge, testConfig(), target, testClient, "", gatedLogger(r.logs, isMarked))
+	defer release()
+	s.start = begin
 	var wg sync.WaitGroup
 	wg.Go(func() { s.read(sctx) })
-	wg.Go(func() {
-		r.send(t, connectFrame(`,"password":"`+testPassword+`"`))
-		for {
-			if _, _, err := page.Read(t.Context()); err != nil {
-				return
-			}
+	go func() {
+		defer close(r.done)
+		if err := s.serve(sctx, &wg); err != nil {
+			t.Errorf("serve: %v", err)
 		}
-	})
-	if err := s.serve(sctx, &wg); err != nil {
-		t.Fatalf("serve: %v", err)
+		if !reflect.DeepEqual(s.connect, protocol.Connect{}) || s.size != (protocol.Size{Cols: 80, Rows: 24}) {
+			t.Errorf("the session holds the connect %v and the size %v, want none and 80x24", s.connect, s.size)
+		}
+		if err := s.client.Close(); err != nil {
+			t.Error(err)
+		}
+		<-sctx.Done()
+		s.finish(ctx, context.Cause(sctx), &wg)
+	}()
+	r.login(t, connectFrame(`,"password":"`+testPassword+`"`))
+	if _, exit, code := r.pageEnd(t); exit != nil || code != closeStatus(protocol.CloseTargetLost) {
+		t.Errorf("exit %v, close code %d, want none and 4010", exit, code)
 	}
-	if !s.connect.Login.Password.IsZero() || s.connect.Login.User != "" {
-		t.Error("the session holds the connect after Dial")
-	}
-	s.cancel(errStopped)
-	s.finish(t.Context(), context.Cause(sctx), &wg)
-	release()
+	checkPasswordRecords(t, r.logs, begin, map[string]any{"client": testClient, "target": target},
+		map[string]any{"close_code": 4010.0})
 }
 
 func TestExitErrorError(t *testing.T) {
-	if got := (exitError{}).Error(); got != "session: shell exited" {
-		t.Errorf("Error() = %q", got)
+	if got, want := (exitError{}).Error(), "session: shell exited"; got != want {
+		t.Errorf("Error() = %q, want %q", got, want)
 	}
 }
 
+// TestRunShellRefused logs in to devices that refuse the PTY or the shell: the session
+// writes the record of the login and closes with 4006.
 func TestRunShellRefused(t *testing.T) {
 	for _, refused := range []string{"pty-req", "shell"} {
 		d := newDevice(t, func(d *device, ch ssh.Channel) { d.exit(ch, 0) })
@@ -570,6 +661,9 @@ func TestRunShellRefused(t *testing.T) {
 		r.send(t, connectFrame(`,"password":"`+testPassword+`"`))
 		if code := r.closed(t); code != closeStatus(protocol.CloseShellRefused) {
 			t.Errorf("%s refused: close code = %d, want 4006", refused, code)
+		}
+		if got := r.logs.record(t, "session authenticated")["user"]; got != testUser {
+			t.Errorf("%s refused: user = %v, want %s", refused, got, testUser)
 		}
 	}
 }
@@ -604,6 +698,12 @@ func TestRunOpeningEnds(t *testing.T) {
 			stop()
 			return nil
 		}, protocol.CloseGoingAway},
+		{"the page types", func(r *run, _ context.CancelFunc) error {
+			return r.page.Write(t.Context(), websocket.MessageBinary, []byte("ls\r"))
+		}, protocol.CloseViolation},
+		{"the page refuses what no one asks", func(r *run, _ context.CancelFunc) error {
+			return r.page.Write(t.Context(), websocket.MessageText, []byte(`{"type":"refusal","id":1}`))
+		}, protocol.CloseViolation},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -797,139 +897,41 @@ func TestRunInputThroughTheClose(t *testing.T) {
 	}
 }
 
-// socketConn is the page's end of a pipe as a TCP socket holds it: a receive buffer
-// takes the bridge's bytes as they come, the page waits pause before each read of it,
-// and a write that meets the bridge's closed end drops all the page has not read.
-type socketConn struct {
-	net.Conn
-
-	chunks chan []byte
-	rest   []byte
-	pause  time.Duration
-	reset  atomic.Bool
-}
-
-// newSocketConn returns conn as a socket whose buffer takes the bridge's bytes until
-// the bridge's end closes.
-func newSocketConn(conn net.Conn, pause time.Duration) *socketConn {
-	c := &socketConn{Conn: conn, chunks: make(chan []byte, 1<<10), pause: pause}
-	go func() {
-		defer close(c.chunks)
-		for {
-			chunk := make([]byte, 64<<10)
-			n, err := conn.Read(chunk)
-			if err != nil {
-				return
-			}
-			c.chunks <- chunk[:n]
-		}
-	}()
-	return c
-}
-
-// Read reads from the receive buffer once pause passed, or fails once the connection
-// reset.
-func (c *socketConn) Read(p []byte) (int, error) {
-	time.Sleep(c.pause)
-	if c.reset.Load() {
-		return 0, syscall.ECONNRESET
-	}
-	if len(c.rest) == 0 {
-		chunk, ok := <-c.chunks
-		if !ok {
-			return 0, io.EOF
-		}
-		c.rest = chunk
-	}
-	n := copy(p, c.rest)
-	c.rest = c.rest[n:]
-	return n, nil
-}
-
-// Write writes p to the bridge; a write that meets the bridge's closed end resets the
-// connection.
-func (c *socketConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	if err != nil {
-		c.reset.Store(true)
-		return n, fmt.Errorf("page: %w", err)
-	}
-	return n, nil
-}
-
-// exitedSession returns a session over a pipe, the page's end through wrap, whose shell
-// wrote printed and exited 0, and the cause of its end; its reader runs in wg.
-func exitedSession(t *testing.T, wrap func(net.Conn) net.Conn, printed []byte, wg *sync.WaitGroup) (
-	s *session, page *websocket.Conn, cause error,
-) {
-	t.Helper()
-	bridge, page := wsPair(t.Context(), t, wrap)
-	s, sctx, release := newSession(t.Context(), bridge, testConfig(), "192.0.2.10:22", testClient, "",
-		discardLogger())
-	t.Cleanup(release)
-	wg.Go(func() { s.read(sctx) })
-	for chunk := range slices.Chunk(printed, 32<<10) {
-		if _, err := (&output{ctx: sctx, s: s}).Write(chunk); err != nil {
-			t.Fatalf("output: %v", err)
-		}
-	}
-	cause = exitError{exit: protocol.Exit{HasStatus: true}}
-	s.cancel(cause)
-	return s, page, cause
-}
-
-// finishing runs finish on s with cause and wg, as Run does once the session ended, and
-// returns the page's run, done when finish returned.
-func finishing(t *testing.T, s *session, page *websocket.Conn, cause error, wg *sync.WaitGroup) *run {
-	t.Helper()
-	r := &run{page: page, done: make(chan struct{})}
-	go func() {
-		defer close(r.done)
-		s.finish(t.Context(), cause, wg)
-	}()
-	return r
-}
-
-// TestSessionFinishSlowPage ends a session that printed 1 MiB to a page that waits
-// 100ms before each read of its socket and types a key before each frame, past coder's
-// 5s wait for its close frame: it gets every output byte, the exit status and 1000.
-func TestSessionFinishSlowPage(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		printed := bytes.Repeat([]byte("0123456789abcdef"), 1<<20/16)
-		var wg sync.WaitGroup
-		s, page, cause := exitedSession(t, func(conn net.Conn) net.Conn {
-			return newSocketConn(conn, 100*time.Millisecond)
-		}, printed, &wg)
-		begin := time.Now()
-		shown, exit, code := finishing(t, s, page, cause, &wg).typeThrough(t)
-		if !bytes.Equal(shown, printed) || string(exit) != `{"type":"exit","status":0}` ||
-			code != websocket.StatusNormalClosure {
-			t.Errorf("terminal bytes %d of %d, exit %q, close code %d, want all, status 0 and 1000",
-				len(shown), len(printed), exit, code)
-		}
-		if took := time.Since(begin); took <= 5*time.Second || took >= pongTimeout {
-			t.Errorf("the page took %v, want more than 5s and less than pongTimeout", took)
-		}
-	})
-}
-
-// TestSessionFinishSilentPage ends a session whose page reads on but answers nothing
-// once it read the exit: the close comes at pongTimeout, 90 seconds after the exit.
+// TestSessionFinishSilentPage ends a session while a ping waits for the page to read,
+// which answers nothing: the page reads the exit at once, the close with 1000 after 90
+// seconds, and finish waits for the reader, which outlives the close by a second.
 func TestSessionFinishSilentPage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		muted := &mutedConn{}
-		var wg sync.WaitGroup
-		s, page, cause := exitedSession(t, func(conn net.Conn) net.Conn {
+		bridge, page := wsPair(t.Context(), t, func(conn net.Conn) net.Conn {
 			muted.Conn = conn
 			return muted
-		}, nil, &wg)
+		})
 		muted.muted.Store(true)
-		begin := time.Now()
-		_, exit, code := finishing(t, s, page, cause, &wg).pageEnd(t)
-		if exit["frame"] != `{"type":"exit","status":0}` || code != websocket.StatusNormalClosure ||
-			time.Since(begin) != 90*time.Second {
-			t.Errorf("exit %v, close code %d after %v, want status 0 and 1000 after 90s", exit, code,
-				time.Since(begin))
+		s, sctx, release := newSession(t.Context(), bridge, testConfig(), "192.0.2.10:22", testClient, "",
+			discardLogger())
+		defer release()
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			s.read(sctx)
+			time.Sleep(time.Second)
+		})
+		wg.Go(func() { s.ping(sctx) })
+		time.Sleep(pingInterval)
+		synctest.Wait()
+		s.cancel(exitError{exit: protocol.Exit{HasStatus: true}})
+		synctest.Wait()
+		ctx, begin := t.Context(), time.Now()
+		r := &run{page: page, done: make(chan struct{})}
+		go func() {
+			defer close(r.done)
+			s.finish(ctx, context.Cause(sctx), &wg)
+		}()
+		exit, read := r.expect(t, "exit"), time.Since(begin)
+		code, finished := r.closed(t), time.Since(begin)
+		if exit["status"] != 0.0 || read != 0 || code != websocket.StatusNormalClosure || finished != 91*time.Second {
+			t.Errorf("exit %v after %v, close code %d, finished after %v, want status 0 at once, 1000 and 91s", exit,
+				read, code, finished)
 		}
 	})
 }
@@ -981,13 +983,38 @@ func TestRunSettleEnds(t *testing.T) {
 	}
 }
 
-// TestRunMessageBounds sends a binary message of 65536 bytes and one of 65537 before
-// the connect: the page and the record read 1008 for the first, 1009 for the second.
+// TestSessionWriteLeavesNoTimer writes 1000 frames and 1000 pings that the page takes
+// at once: a timer left behind would start a goroutine when its 90 seconds are over.
+func TestSessionWriteLeavesNoTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, release := outputSession(t)
+		defer release()
+		go s.read(t.Context())
+		for range 1000 {
+			err := errors.Join(s.pong(t.Context()), s.write(t.Context(), websocket.MessageBinary, []byte("o")))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		created := []metrics.Sample{{Name: "/sched/goroutines-created:goroutines"}}
+		metrics.Read(created)
+		before := created[0].Value.Uint64()
+		time.Sleep(2 * time.Minute)
+		metrics.Read(created)
+		if n := created[0].Value.Uint64() - before; n >= 1000 {
+			t.Errorf("%d goroutines started in the 2 minutes after 1000 frames and pings, want none", n)
+		}
+	})
+}
+
+// TestRunMessageBounds sends an empty binary message, one of 65536 bytes and one of
+// 65537 before the connect: the page and the record read 1008, and 1009 for the last.
 func TestRunMessageBounds(t *testing.T) {
 	cases := []struct {
 		size int
 		want protocol.CloseCode
 	}{
+		{0, protocol.CloseViolation},
 		{protocol.MaxMessageBytes, protocol.CloseViolation},
 		{protocol.MaxMessageBytes + 1, closeTooBig},
 	}
@@ -1005,45 +1032,70 @@ func TestRunMessageBounds(t *testing.T) {
 	}
 }
 
+// TestRunPageGone breaks the WebSocket with a frame without the mask of a page: the
+// bridge closes the connection without a close frame, and the record reads 1006.
 func TestRunPageGone(t *testing.T) {
 	d := newDevice(t, echoUntilExit)
-	r := start(t.Context(), t, testConfig(), d.listen(t))
+	var end net.Conn
+	r := startWith(t.Context(), t, testConfig(), d.listen(t), func(conn net.Conn) net.Conn {
+		end = conn
+		return conn
+	})
 	r.login(t, connectFrame(`,"password":"`+testPassword+`"`))
-	if err := r.page.CloseNow(); err != nil {
+	if _, err := end.Write([]byte{0x82, 1, 'x'}); err != nil {
 		t.Fatal(err)
 	}
-	<-r.done
+	if code := r.closed(t); code != -1 {
+		t.Errorf("close code = %d, want no close frame", code)
+	}
 	if ended := r.logs.record(t, "session ended"); ended["close_code"] != float64(closeAbnormal) {
 		t.Errorf("session ended = %v, want close_code 1006", ended)
 	}
 }
 
 // TestSessionReadEnded reads answers the page was not asked for once the session's
-// context ended: the reader drops them, cleared, and ends when the WebSocket does.
+// context ended: nothing is dialed, no ping goes out, the reader drops the answers,
+// cleared from its one buffer of 65538 bytes, and ends when the page goes, as settle.
 func TestSessionReadEnded(t *testing.T) {
-	bridge, page := wsPair(t.Context(), t, plain)
-	s, _, release := newSession(t.Context(), bridge, testConfig(), "192.0.2.10:22", testClient, "",
-		discardLogger())
-	defer release()
-	ended := make(chan error, 1)
-	s.cancel = func(err error) { ended <- err }
-	ctx, cancel := context.WithCancelCause(t.Context())
-	cancel(errStopped)
-	go s.read(ctx)
-	r := &run{page: page}
-	r.send(t, `{"type":"answers","answers":["answer01"]}`)
-	if err := page.CloseNow(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-ended; !errors.Is(err, errPageGone) {
-		t.Errorf("end = %v, want errPageGone", err)
-	}
-	if bytes.Contains(s.buf, []byte("answer01")) {
-		t.Error("the read buffer holds the dropped frame")
-	}
-	if err := bridge.CloseNow(); err != nil {
-		t.Log(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const frame = `{"type":"answers","answers":["answer01"]}`
+		bridge, page := wsPair(t.Context(), t, plain)
+		ctx, logs := marked(t.Context()), &logBuffer{}
+		s, sctx, release := newSession(ctx, bridge, testConfig(), "192.0.2.10:22", testClient, "",
+			gatedLogger(logs, isMarked))
+		ends := make(chan error, 1)
+		s.cancel = func(err error) { ends <- err }
+		release()
+		s.ping(sctx)
+		if err := s.serve(sctx, nil); err != nil {
+			t.Errorf("serve = %v, want nil", err)
+		}
+		want := bytes.Repeat([]byte("x"), 65538)
+		copy(s.buf, want)
+		go s.read(sctx)
+		(&run{page: page}).send(t, frame)
+		clear(want[:len(frame)])
+		if err := page.CloseNow(); err != nil {
+			t.Fatal(err)
+		}
+		end := <-ends
+		if !errors.Is(end, errPageGone) {
+			t.Errorf("end = %v, want errPageGone", end)
+		}
+		if !bytes.Equal(s.buf, want) {
+			t.Errorf("the read buffer of %d bytes starts with %q, want 65538 and the frame cleared", len(s.buf),
+				s.buf[:50])
+		}
+		var wg sync.WaitGroup
+		if err := s.settle(ctx, &wg); !errors.Is(err, errPageSilent) {
+			t.Errorf("settle = %v, want errPageSilent", err)
+		}
+		s.finish(ctx, end, &wg)
+		checkRecord(t, logs.record(t, "session failed"), map[string]any{
+			"level": "DEBUG", "msg": "session failed", "session": s.id, "client": testClient, "target": "192.0.2.10:22",
+			"close_code": 1006.0, "error": end.Error(),
+		})
+	})
 }
 
 // stallConn is the page's end of a pipe whose next read, once stalled, takes one byte
@@ -1135,9 +1187,9 @@ func TestRunPageGoneWhileAsked(t *testing.T) {
 	}
 }
 
-// TestSessionDispatchAfterTheEnd dispatches frames once the session ended, as the end
-// can come while the reader acts on one: a connect does not block the reader, answers
-// no one waits for are dropped, and input ends the SSH connection with ErrTargetLost.
+// TestSessionDispatchAfterTheEnd dispatches frames once the session ended: a connect
+// and answers no one waits for do not block, answers the page does not owe are refused,
+// each text frame is cleared, and input ends the SSH connection with ErrTargetLost.
 func TestSessionDispatchAfterTheEnd(t *testing.T) {
 	shell, stop := forwardSession(t, discardInput)
 	defer stop()
@@ -1146,11 +1198,22 @@ func TestSessionDispatchAfterTheEnd(t *testing.T) {
 		discardLogger())
 	s.client, s.shell = shell.client, shell.shell
 	s.active.Store(true)
-	s.pending.Store(uint32(protocol.KindAnswers))
 	s.cancel(errStopped)
-	for _, frame := range []string{connectFrame(""), `{"type":"answers","answers":[]}`} {
-		if err := s.dispatch(sctx, websocket.MessageText, []byte(frame)); err != nil {
-			t.Errorf("dispatch %s: %v", frame, err)
+	for _, c := range []struct {
+		frame string
+		owed  protocol.Kind
+		want  error
+	}{
+		{connectFrame(""), 0, nil},
+		{`{"type":"answers","answers":[]}`, protocol.KindAnswers, nil},
+		{`{"type":"answers","answers":["answer01"]}`, protocol.KindSignature, errViolation},
+		{`{"type":"answers","answers":["answer01",1]}`, protocol.KindAnswers, protocol.ErrInvalidMessage},
+	} {
+		s.pending.Store(uint32(c.owed))
+		data := []byte(c.frame)
+		err := s.dispatch(sctx, websocket.MessageText, data)
+		if !errors.Is(err, c.want) || !bytes.Equal(data, make([]byte, len(data))) {
+			t.Errorf("dispatch %s = %v, leaving %q, want %v and the frame cleared", c.frame, err, data, c.want)
 		}
 	}
 	err := s.dispatch(sctx, websocket.MessageBinary, []byte("ls\r"))

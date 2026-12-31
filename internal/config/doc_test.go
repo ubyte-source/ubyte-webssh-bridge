@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -31,8 +33,8 @@ const (
 // testAddress is the loopback listen address of baseEnvironment.
 const testAddress = "127.0.0.1:8443"
 
-// pairFiles writes to a directory of t a self-signed certificate and its key as PEM
-// files and returns their paths.
+// pairFiles writes to a directory of t a self-signed certificate, twice as a chain of
+// two, and its key as PEM files and returns their paths.
 func pairFiles(t *testing.T) (cert, key string) {
 	t.Helper()
 	pk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -54,7 +56,8 @@ func pairFiles(t *testing.T) (cert, key string) {
 		t.Fatalf("x509.MarshalECPrivateKey error = %v, want nil", err)
 	}
 	dir := t.TempDir()
-	cert = writeFile(t, dir, "certificate.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	chain := bytes.Repeat(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 2)
+	cert = writeFile(t, dir, "certificate.crt", chain)
 	key = writeFile(t, dir, "certificate.key", pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
 	return cert, key
 }
@@ -116,56 +119,48 @@ func cleanEnvironment(t *testing.T) {
 	}
 }
 
-// loadWith runs Load over args in a clean environment plus env and returns the
-// configuration, the usage written and the error.
-func loadWith(t *testing.T, env map[string]string, args []string) (*Config, string, error) {
+// over returns env with the variables of changes set over it.
+func over(env, changes map[string]string) map[string]string {
+	out := maps.Clone(env)
+	maps.Copy(out, changes)
+	return out
+}
+
+// loadWith runs Load over args in a clean environment plus env, set in falling name
+// order, and returns the configuration, the usage written and the error.
+func loadWith(t *testing.T, env map[string]string, args ...string) (*Config, string, error) {
 	t.Helper()
 	cleanEnvironment(t)
-	for name, v := range env {
-		t.Setenv(name, v)
+	for _, name := range slices.Backward(slices.Sorted(maps.Keys(env))) {
+		t.Setenv(name, env[name])
 	}
 	var usage strings.Builder
 	cfg, err := Load(args, &usage)
 	return cfg, usage.String(), err
 }
 
-// problemsOf returns the errors err joins: none for nil, err alone for one error.
-func problemsOf(err error) []error {
-	if joined, ok := errors.AsType[joinedError](err); ok {
-		return joined.Unwrap()
-	}
-	if err == nil {
-		return nil
-	}
-	return []error{err}
-}
-
-// hasProblem reports whether err, a joined error of Load, holds a problem whose text
-// starts with names and that is both ErrInvalidConfig and rule.
-func hasProblem(err error, names string, rule error) bool {
-	return slices.ContainsFunc(problemsOf(err), func(p error) bool {
-		return strings.HasPrefix(p.Error(), names+": ") && errors.Is(p, rule) && errors.Is(p, ErrInvalidConfig)
-	})
-}
-
-// wantProblem is a problem a test requires: its rule and the names it starts with.
+// wantProblem is a problem a test requires: the rule it wraps and its whole text.
 type wantProblem struct {
-	rule  error
-	names string
+	rule error
+	text string
 }
 
-// checkProblems fails t unless err, a joined error of Load, holds the problems want
-// and no other.
-func checkProblems(t *testing.T, what string, err error, want ...wantProblem) {
+// checkProblems loads env and args and fails t unless Load returns no Config and the
+// problems want, in their order and no other, each ErrInvalidConfig; it returns the
+// usage written.
+func checkProblems(t *testing.T, env map[string]string, args []string, want ...wantProblem) (usage string) {
 	t.Helper()
-	for _, w := range want {
-		if !hasProblem(err, w.names, w.rule) {
-			t.Errorf("%s: Load() error = %v, want a problem of %s wrapping %v", what, err, w.names, w.rule)
-		}
+	cfg, usage, err := loadWith(t, env, args...)
+	var problems []error
+	if joined, ok := errors.AsType[joinedError](err); ok {
+		problems = joined.Unwrap()
 	}
-	if got := len(problemsOf(err)); got != len(want) {
-		t.Errorf("%s: Load() returned %d problems, want %d: %v", what, got, len(want), err)
+	if cfg != nil || !slices.EqualFunc(problems, want, func(p error, w wantProblem) bool {
+		return p.Error() == w.text && errors.Is(p, w.rule) && errors.Is(p, ErrInvalidConfig)
+	}) {
+		t.Errorf("Load(%q) of %v = %v,\n%v\nwant no Config and the problems\n%v", args, env, cfg, err, want)
 	}
+	return usage
 }
 
 // namesOf returns the names a problem of the setting of env starts with: its flag
@@ -178,4 +173,16 @@ func namesOf(env string) string {
 // lower case, each underscore a hyphen.
 func flagOf(env string) string {
 	return "-" + strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(env, envPrefix)), "_", "-")
+}
+
+// openRelay is the problem of address, a listener beyond loopback without a target.
+func openRelay(address string) wantProblem {
+	return wantProblem{errOpenRelay, namesOf(envAddress) + `: "` + address + `" listens beyond loopback while ` +
+		"-ssh-target (UWSB_SSH_TARGET) is empty, so any client could name any host"}
+}
+
+// perHostOverTotal is the problem of perHost, a per-host cap over a total of 5.
+func perHostOverTotal(perHost string) wantProblem {
+	return wantProblem{errPerHostOverTotal, namesOf("UWSB_CONN_MAX_PER_HOST") + ": " + perHost +
+		" is more than -conn-max-total (UWSB_CONN_MAX_TOTAL), 5"}
 }
