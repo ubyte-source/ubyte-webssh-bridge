@@ -193,6 +193,26 @@ func TestLimiterRetireOnAStaleLoad(t *testing.T) {
 	}
 }
 
+// TestLimiterRetireConcurrently retires cells from callers that race for each one: a
+// cell leaves the count once.
+func TestLimiterRetireConcurrently(t *testing.T) {
+	const callers = 4
+	l, cells := newLimiter(testRate()), make([]cell, 200_000)
+	l.count.Store(int64(len(cells)))
+	var retiring sync.WaitGroup
+	for range callers {
+		retiring.Go(func() {
+			for i := range cells {
+				l.retire(&cells[i], 0)
+			}
+		})
+	}
+	retiring.Wait()
+	if got := l.count.Load(); got != 0 {
+		t.Errorf("count after every cell retired = %d, want 0", got)
+	}
+}
+
 // TestLimiterStoreKeepsAKnownCell stores a key another caller stored first: the
 // known cell comes back and the count gives back its reservation.
 func TestLimiterStoreKeepsAKnownCell(t *testing.T) {
