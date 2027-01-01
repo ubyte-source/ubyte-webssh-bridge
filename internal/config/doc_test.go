@@ -105,16 +105,15 @@ func newTable() []setting {
 	return settings(&Config{})
 }
 
-// cleanEnvironment unsets, for the test, every UWSB_ variable, so only the variables
-// the test sets count.
+// cleanEnvironment empties the environment for the test, so only the variables the test
+// sets count.
 func cleanEnvironment(t *testing.T) {
 	t.Helper()
 	for _, pair := range os.Environ() {
-		if name, _, _ := strings.Cut(pair, "="); strings.HasPrefix(name, envPrefix) {
-			t.Setenv(name, "")
-			if err := os.Unsetenv(name); err != nil {
-				t.Fatalf("os.Unsetenv(%s) error = %v, want nil", name, err)
-			}
+		name, _, _ := strings.Cut(pair, "=")
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatalf("os.Unsetenv(%s) error = %v, want nil", name, err)
 		}
 	}
 }
@@ -126,8 +125,8 @@ func over(env, changes map[string]string) map[string]string {
 	return out
 }
 
-// loadWith runs Load over args in a clean environment plus env, set in falling name
-// order, and returns the configuration, the usage written and the error.
+// loadWith runs Load over args in an environment of env alone, its last name first, and
+// returns the configuration, the usage written and the error.
 func loadWith(t *testing.T, env map[string]string, args ...string) (*Config, string, error) {
 	t.Helper()
 	cleanEnvironment(t)

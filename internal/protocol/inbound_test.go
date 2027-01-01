@@ -154,10 +154,10 @@ func TestDecodeBoundsUserPasswordAnswer(t *testing.T) {
 	})
 }
 
-// TestDecodeBoundsUserControlBytes decodes users whose JSON escapes a byte: a control
-// byte or DEL breaks the rule, the other bytes do not.
+// TestDecodeBoundsUserControlBytes decodes users of one escaped byte: a control byte or
+// DEL breaks the rule, the other bytes do not.
 func TestDecodeBoundsUserControlBytes(t *testing.T) {
-	frame := func(c int) string { return fmt.Sprintf(`{"type":"connect","user":"user\u%04x","cols":1,"rows":1}`, c) }
+	frame := func(c int) string { return fmt.Sprintf(`{"type":"connect","user":"\u%04x","cols":1,"rows":1}`, c) }
 	for c := range 0x80 {
 		_, err := Decode([]byte(frame(c)))
 		var broken invalid

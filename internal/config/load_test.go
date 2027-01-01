@@ -392,7 +392,7 @@ func TestLoadReturnsTheUnreadNames(t *testing.T) {
 	want.unread = []string{"UWSB_ALPHA", "UWSB_SESSION_IDLE_TIMEOUT", "UWSB_conn_max_total"}
 	cfg, _, err := loadWith(t, over(env, map[string]string{
 		"UWSB_conn_max_total": "20", "UWSB_SESSION_IDLE_TIMEOUT": "30m", "UWSB_ALPHA": "a=b", "UWSB_EMPTY": "",
-		"HOST": "192.0.2.10", "XUWSB_RATE_BURST": "3",
+		"HOST": "192.0.2.10", "OLD_UWSB_RATE_BURST": "3",
 	}))
 	checkConfig(t, "unread variables", cfg, err, &want)
 }
