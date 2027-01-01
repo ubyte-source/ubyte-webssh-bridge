@@ -229,11 +229,23 @@ func passwordPrompt() round {
 	return prompt(testUser+"@2001:db8::10's password: ", false, testPassword)
 }
 
+// TestPrompterPasswordAsked logs in with no key and no typed password to a device that
+// takes either: it gets no key and one password, the page's answer.
 func TestPrompterPasswordAsked(t *testing.T) {
 	d := newDevice(t)
+	d.acceptKey(nil)
+	var tried []string
+	accepts := d.config.PasswordCallback
+	d.config.PasswordCallback = func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+		tried = append(tried, string(password))
+		return accepts(meta, password)
+	}
 	page := newTestPage(t, nil, []string{testPassword})
 	checkMethod(t, d, &protocol.Login{User: testUser}, page, methodPassword)
 	checkChallenges(t, page, passwordPrompt())
+	if !slices.Equal(tried, []string{testPassword}) {
+		t.Errorf("passwords the device got = %q, want the page's alone", tried)
+	}
 }
 
 func TestPrompterPasswordTypedThenAsked(t *testing.T) {
