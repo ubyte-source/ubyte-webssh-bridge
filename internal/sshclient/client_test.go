@@ -389,6 +389,46 @@ func TestLogInPrefersTheSecureAlgorithms(t *testing.T) {
 	}
 }
 
+// TestAlgorithms holds the lists of the README, whose order two old servers need:
+// AireOS 8.10.105 to 8.10.122 offers nistp384 and nistp521 and can do neither, and a
+// Dropbear before 2020.81 finds the first 19 names of a longer list.
+func TestAlgorithms(t *testing.T) {
+	all := algorithms()
+	cases := []struct {
+		kind      string
+		got, want []string
+	}{
+		{"key exchanges", all.KeyExchanges, []string{
+			"mlkem768x25519-sha256", "curve25519-sha256", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384",
+			"ecdh-sha2-nistp521", "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512",
+			"diffie-hellman-group-exchange-sha256", "diffie-hellman-group14-sha1", "diffie-hellman-group1-sha1",
+			"diffie-hellman-group-exchange-sha1",
+		}},
+		{"ciphers", all.Ciphers, []string{
+			"aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "chacha20-poly1305@openssh.com", "aes128-ctr",
+			"aes192-ctr", "aes256-ctr", "aes128-cbc", "3des-cbc", "arcfour256", "arcfour128", "arcfour",
+		}},
+		{"MACs", all.MACs, []string{
+			"hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512",
+			"hmac-sha1", "hmac-sha1-96",
+		}},
+		{"host keys", all.HostKeys, []string{
+			"rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+			"ssh-ed25519", "ssh-mldsa-44", "ssh-mldsa-65", "ssh-mldsa-87", "ssh-mldsa44-ed25519", "ssh-rsa",
+			"rsa-sha2-256-cert-v01@openssh.com", "rsa-sha2-512-cert-v01@openssh.com",
+			"ecdsa-sha2-nistp256-cert-v01@openssh.com", "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+			"ecdsa-sha2-nistp521-cert-v01@openssh.com", "ssh-ed25519-cert-v01@openssh.com",
+			"ssh-mldsa-44-cert-v01@golang.org", "ssh-mldsa-65-cert-v01@golang.org",
+			"ssh-mldsa-87-cert-v01@golang.org", "ssh-mldsa44-ed25519-cert", "ssh-rsa-cert-v01@openssh.com",
+		}},
+	}
+	for _, c := range cases {
+		if !slices.Equal(c.got, c.want) {
+			t.Errorf("%s = %q, want %q", c.kind, c.got, c.want)
+		}
+	}
+}
+
 func TestLogInHostKeyReportedOnce(t *testing.T) {
 	d := newDevice(t)
 	host := newHostKey(t)
@@ -417,8 +457,10 @@ func TestLogInHostKeyReportedOnce(t *testing.T) {
 	}
 }
 
+// TestLogInCertificateHostKey logs in to a device whose one host key is a certificate
+// that signs with ssh-rsa, the last name of the host key list.
 func TestLogInCertificateHostKey(t *testing.T) {
-	authority, host := newHostKey(t), newHostKey(t)
+	authority, host := newHostKey(t), sha1HostKey(t)
 	cert := &ssh.Certificate{Key: host.PublicKey(), CertType: ssh.HostCert, ValidPrincipals: []string{"192.0.2.10"},
 		ValidBefore: ssh.CertTimeInfinity}
 	if err := cert.SignCert(rand.Reader, authority); err != nil {
@@ -435,7 +477,7 @@ func TestLogInCertificateHostKey(t *testing.T) {
 	if _, err := logInPipe(t, d, passwordLogin(), page); err != nil {
 		t.Fatalf("logIn: %v", err)
 	}
-	want := []string{"ssh-ed25519 " + ssh.FingerprintSHA256(host.PublicKey())}
+	want := []string{"ssh-rsa " + ssh.FingerprintSHA256(host.PublicKey())}
 	if !slices.Equal(page.hostKeys, want) {
 		t.Errorf("host keys = %q, want %q", page.hostKeys, want)
 	}

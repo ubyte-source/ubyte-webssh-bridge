@@ -63,7 +63,7 @@ mkdir -p tls && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -n
   -keyout tls/certificate.key -out tls/certificate.crt
 sudo chown 65532:65532 tls/certificate.crt tls/certificate.key
 docker run -d -p 8443:8443 -v "$PWD/tls:/data:ro" -e UWSB_SSH_TARGET=192.0.2.10:22 \
-  ubyte/ubyte-webssh-bridge:2.0.4
+  ubyte/ubyte-webssh-bridge:2.0.5
 ```
 
 The image runs as uid 65532, which must be able to read both files. Open
@@ -75,7 +75,7 @@ run it with `--network host` and `UWSB_SSH_TARGET=127.0.0.1:22`.
 ### Single binary
 
 ```bash
-go install github.com/ubyte-source/ubyte-webssh-bridge/cmd/ubyte-webssh-bridge@2.0.4
+go install github.com/ubyte-source/ubyte-webssh-bridge/cmd/ubyte-webssh-bridge@2.0.5
 ubyte-webssh-bridge -ssh-target 127.0.0.1:22 \
   -server-cert /etc/ssl/bridge.example.test.crt -server-key /etc/ssl/bridge.example.test.key
 ```
@@ -304,16 +304,19 @@ header, which would bind every port of the host name.
 
 The client offers x/crypto's secure algorithms, then the insecure ones it still implements:
 
-- key exchange: mlkem768x25519-sha256, ecdh-sha2-nistp384, ecdh-sha2-nistp521,
-  curve25519-sha256, ecdh-sha2-nistp256, diffie-hellman-group14-sha256,
+- key exchange: mlkem768x25519-sha256, curve25519-sha256, ecdh-sha2-nistp256,
+  ecdh-sha2-nistp384, ecdh-sha2-nistp521, diffie-hellman-group14-sha256,
   diffie-hellman-group16-sha512, diffie-hellman-group-exchange-sha256, then
   diffie-hellman-group14-sha1, diffie-hellman-group1-sha1, diffie-hellman-group-exchange-sha1;
+  nistp384 and nistp521 come after nistp256, since a Cisco controller on AireOS 8.10.105 to
+  8.10.122 offers the two and can do neither;
 - ciphers: aes128-gcm, aes256-gcm, chacha20-poly1305, aes128/192/256-ctr, then aes128-cbc,
   3des-cbc, arcfour256, arcfour128, arcfour;
 - MACs: hmac-sha2-256-etm, hmac-sha2-512-etm, hmac-sha2-256, hmac-sha2-512, hmac-sha1, then
   hmac-sha1-96;
-- host keys: the RSA-SHA2, ECDSA and Ed25519 certificates, the ML-DSA certificates, the
-  RSA-SHA2, ECDSA and Ed25519 keys and the ML-DSA keys, then ssh-rsa and its certificate.
+- host keys: the RSA-SHA2, ECDSA, Ed25519 and ML-DSA keys and ssh-rsa, then the certificates
+  in the same order, since a Dropbear before 2020.81 finds the first 19 names of a longer
+  list.
 
 The bridge accepts the host key of the first key exchange and pins it for the connection, so
 a rekey that presents another key ends the connection. It logs the key's type and SHA256
