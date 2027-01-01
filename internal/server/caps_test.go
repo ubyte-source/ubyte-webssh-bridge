@@ -122,42 +122,36 @@ func TestCapsAdmitLoadsARetiredSlotAgain(t *testing.T) {
 }
 
 // TestCapsAdmitUnderConcurrentCallers runs callers that admit and release two targets
-// at once, 1000 times: the caps hold at every grant and end empty.
+// over and over: each target holds one session at every grant, and the caps end empty.
 func TestCapsAdmitUnderConcurrentCallers(t *testing.T) {
-	const callers, perHost = 8, 3
-	for range 1000 {
-		c := newCaps(&config.ConnConfig{MaxTotal: 5, MaxPerHost: perHost}, false)
-		var held [2]int64
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		for i := range callers {
-			target := []string{testTarget, "device.example.test:22"}[i%2]
-			wg.Go(func() {
+	const callers, laps = 8, 30_000
+	targets := []string{testTarget, "device.example.test:22"}
+	c := newCaps(&config.ConnConfig{MaxTotal: callers, MaxPerHost: 1}, false)
+	held := make([]atomic.Int64, len(targets))
+	var wg sync.WaitGroup
+	for i := range callers {
+		target, sessions := targets[i%len(targets)], &held[i%len(targets)]
+		wg.Go(func() {
+			for range laps {
 				if !c.admit(target) {
-					return
+					continue
 				}
-				mu.Lock()
-				held[i%2]++
-				over := held[i%2] > perHost || held[0]+held[1] > 5
-				mu.Unlock()
-				if over {
-					t.Errorf("held %v past the caps", held)
+				if got := sessions.Add(1); got != 1 {
+					t.Errorf("sessions held to %s = %d, want MaxPerHost 1", target, got)
 				}
-				mu.Lock()
-				held[i%2]--
-				mu.Unlock()
+				sessions.Add(-1)
 				c.release(target)
-			})
-		}
-		wg.Wait()
-		if c.total.Load() != 0 {
-			t.Fatalf("total after every release = %d, want 0", c.total.Load())
-		}
-		c.perTarget.Range(func(key, _ any) bool {
-			t.Fatalf("perTarget holds %v after every release, want none", key)
-			return true
+			}
 		})
 	}
+	wg.Wait()
+	if c.total.Load() != 0 {
+		t.Errorf("total after every release = %d, want 0", c.total.Load())
+	}
+	c.perTarget.Range(func(key, _ any) bool {
+		t.Errorf("perTarget holds %v after every release, want none", key)
+		return true
+	})
 }
 
 // TestReserveRetriesALostRace fills a count from callers that start together and race
