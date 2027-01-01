@@ -151,15 +151,28 @@ func modulusBits(key ssh.PublicKey) int {
 	return pub.N.BitLen()
 }
 
-// algorithms returns x/crypto's secure algorithms, then its insecure ones.
+// algorithms returns x/crypto's secure algorithms, then its insecure ones, in the order
+// that two old servers need: AireOS 8.10.105 to 8.10.122 offers nistp384 and nistp521
+// and can do neither, a Dropbear before 2020.81 finds 19 names of a longer list.
 func algorithms() ssh.Algorithms {
 	secure, insecure := ssh.SupportedAlgorithms(), ssh.InsecureAlgorithms()
 	return ssh.Algorithms{
-		KeyExchanges: slices.Concat(secure.KeyExchanges, insecure.KeyExchanges),
-		Ciphers:      slices.Concat(secure.Ciphers, insecure.Ciphers),
-		MACs:         slices.Concat(secure.MACs, insecure.MACs),
-		HostKeys:     slices.Concat(secure.HostKeys, insecure.HostKeys),
+		KeyExchanges: ahead(slices.Concat(secure.KeyExchanges, insecure.KeyExchanges),
+			func(name string) bool {
+				return name == ssh.KeyExchangeMLKEM768X25519 ||
+					name == ssh.KeyExchangeCurve25519 || name == ssh.KeyExchangeECDHP256
+			}),
+		Ciphers: slices.Concat(secure.Ciphers, insecure.Ciphers),
+		MACs:    slices.Concat(secure.MACs, insecure.MACs),
+		HostKeys: ahead(slices.Concat(secure.HostKeys, insecure.HostKeys),
+			func(name string) bool { return !strings.Contains(name, "-cert") }),
 	}
+}
+
+// ahead puts the names that early accepts before the others, each group in its order.
+func ahead(names []string, early func(name string) bool) []string {
+	late := slices.DeleteFunc(slices.Clone(names), early)
+	return append(slices.DeleteFunc(names, func(name string) bool { return !early(name) }), late...)
 }
 
 // logIn runs the SSH handshake and the login over conn within timeout, the page
