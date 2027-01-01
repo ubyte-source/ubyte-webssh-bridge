@@ -238,13 +238,14 @@ func TestServeSocketRefusesWithoutOrigin(t *testing.T) {
 	}
 }
 
-// TestServeSocketRefusesAnInvalidTarget dials paths that name no target on the path
+// TestServeSocketRefusesAnInvalidTarget requests paths that name no target on the path
 // route: 400 invalid target and a record without a peer.
 func TestServeSocketRefusesAnInvalidTarget(t *testing.T) {
 	r := serveTest(t, testConfig(""))
 	for _, path := range []string{"/ws/a%20b/22", "/ws/192.0.2.10/0", "/ws/192.0.2.10/+22"} {
-		if _, hs, err := r.dial(t, path); err == nil || hs.status != http.StatusBadRequest {
-			t.Errorf("dial %s = %d, %v, want 400", path, hs.status, err)
+		status, body := r.get(t, path, http.Header{"Origin": {"https://" + r.addr}})
+		if status != http.StatusBadRequest || body != "invalid target\n" {
+			t.Errorf("GET %s = %d %q, want 400 invalid target", path, status, body)
 		}
 	}
 	if rec := awaitRefused(t, r, refusedTarget); rec["client"] != "127.0.0.1" || rec["peer"] != nil {
@@ -303,7 +304,8 @@ func TestServeSocketHoldsTheStopBeforeTheHijack(t *testing.T) {
 }
 
 // TestServeSocketClosesBusy fills the caps and dials: the session closes with 4007 and
-// its reason, and the record of a close that succeeds has no error.
+// its reason, and the record of a close that succeeds names the client and the target
+// without an error.
 func TestServeSocketClosesBusy(t *testing.T) {
 	r := serveTest(t, testConfig(testTarget))
 	admits(r.server.caps, r.server.cfg.Conn.MaxTotal)
@@ -314,8 +316,9 @@ func TestServeSocketClosesBusy(t *testing.T) {
 	if got := closeStatus(t, conn); got != websocket.StatusCode(protocol.CloseBusy) {
 		t.Errorf("close status = %d, want %d", got, protocol.CloseBusy)
 	}
-	if _, failed := awaitRefused(t, r, refusedBusy)["error"]; failed {
-		t.Errorf("refused record = %v, want no error", r.log.records("refused"))
+	rec := awaitRefused(t, r, refusedBusy)
+	if rec["client"] != "127.0.0.1" || rec["target"] != testTarget || rec["error"] != nil {
+		t.Errorf("refused record = %v, want client 127.0.0.1, target %s and no error", rec, testTarget)
 	}
 }
 
@@ -404,17 +407,22 @@ func TestServeSocketRunsASession(t *testing.T) {
 	}
 }
 
-// TestServeSocketReleasesTheSlot holds the one session MaxTotal allows: another closes
-// with 4007, and once the first ends a new one runs.
+// TestServeSocketReleasesTheSlot holds the one session MaxTotal allows and MaxPerHost
+// its target on the path route: another closes with 4007, and once the first ends a
+// new one runs.
 func TestServeSocketReleasesTheSlot(t *testing.T) {
-	cfg := testConfig(testTarget)
-	cfg.Conn.MaxTotal = 1
+	cfg := testConfig("")
+	cfg.Conn.MaxTotal, cfg.Conn.MaxPerHost = 1, 1
 	r := serveTest(t, cfg)
-	first, _, err := r.dial(t, "/ws")
-	if err != nil || !waitUntil(func() bool { return r.server.caps.total.Load() == 1 }) {
-		t.Fatalf("dial /ws = %v, total %d, want a session", err, r.server.caps.total.Load())
+	const path = "/ws/192.0.2.10/22"
+	started := func(n int) func() bool {
+		return func() bool { return len(r.log.records("session started")) == n }
 	}
-	second, _, err := r.dial(t, "/ws")
+	first, _, err := r.dial(t, path)
+	if err != nil || !waitUntil(started(1)) {
+		t.Fatalf("dial %s = %v, total %d, want a session", path, err, r.server.caps.total.Load())
+	}
+	second, _, err := r.dial(t, path)
 	if err != nil || closeStatus(t, second) != websocket.StatusCode(protocol.CloseBusy) {
 		t.Fatalf("second dial = %v, want a close with 4007", err)
 	}
@@ -424,8 +432,8 @@ func TestServeSocketReleasesTheSlot(t *testing.T) {
 	if !waitUntil(func() bool { return r.server.caps.total.Load() == 0 }) {
 		t.Fatal("the first session kept its slot after the page closed, want it released")
 	}
-	third, _, err := r.dial(t, "/ws")
-	if err != nil || !waitUntil(func() bool { return r.server.caps.total.Load() == 1 }) {
+	third, _, err := r.dial(t, path)
+	if err != nil || !waitUntil(started(2)) {
 		t.Fatalf("third dial = %v, total %d, want a session", err, r.server.caps.total.Load())
 	}
 	if err := third.Close(websocket.StatusNormalClosure, ""); err != nil {

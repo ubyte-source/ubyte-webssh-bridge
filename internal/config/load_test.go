@@ -257,6 +257,12 @@ func TestLoadRefusesMalformedValues(t *testing.T) {
 	}
 }
 
+// goldenUsage returns the text of testdata/ubyte-webssh-bridge-help.golden.
+func goldenUsage(t *testing.T) string {
+	t.Helper()
+	return string(fileBytes(t, filepath.Join("testdata", "ubyte-webssh-bridge-help.golden")))
+}
+
 // The problems of a command line after the position of the argument.
 const (
 	badFlag     = " is an unknown flag, a flag without its value or a malformed flag"
@@ -279,9 +285,13 @@ func TestLoadRefusesExtraArguments(t *testing.T) {
 		{errCommandLine, "2" + badFlag, []string{"-rate-burst=3", "-conn-max-total"}},
 		{errCommandLine, "1" + badFlag, []string{"---rate-burst=7"}},
 	} {
+		want := ""
+		if strings.HasSuffix(tc.text, badFlag) {
+			want = goldenUsage(t)
+		}
 		usage := checkProblems(t, base, tc.args, wantProblem{tc.rule, "command line: argument " + tc.text})
-		if wrote := usage != ""; wrote != strings.HasSuffix(tc.text, badFlag) {
-			t.Errorf("Load(%q) wrote the usage %q, want it for a flag alone", tc.args, usage)
+		if usage != want {
+			t.Errorf("Load(%q) wrote the usage\n%s\nwant it for a flag alone\n%s", tc.args, usage, want)
 		}
 	}
 }
@@ -401,7 +411,7 @@ func TestLoadReturnsTheUnreadNames(t *testing.T) {
 // whatever the settings hold: each flag in name order with its help, its type unless a
 // bool and its default unless zero.
 func TestLoadWritesTheGoldenUsage(t *testing.T) {
-	golden := string(fileBytes(t, filepath.Join("testdata", "ubyte-webssh-bridge-help.golden")))
+	golden := goldenUsage(t)
 	env := map[string]string{"UWSB_RATE_BURST": "5"}
 	if _, usage, err := loadWith(t, env, "-conn-max-total=7", "-h"); usage != golden {
 		t.Errorf("Load(-h) = %v wrote the usage\n%s\nwant the golden\n%s", err, usage, golden)
