@@ -68,6 +68,9 @@ func TestPageSignerSign(t *testing.T) {
 	if err != nil || sig.Format != ssh.KeyAlgoECDSA256 {
 		t.Fatalf("Sign = %v, %v", sig, err)
 	}
+	if err := s.PublicKey().Verify([]byte("data"), sig); err != nil {
+		t.Errorf("Verify(data) of the signature of Sign = %v, want nil", err)
+	}
 }
 
 func TestPageSignerSignWithAlgorithmRefuses(t *testing.T) {
