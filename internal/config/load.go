@@ -248,12 +248,8 @@ func writeUsage(w io.Writer, fs *flag.FlagSet, defined []*setting) error {
 
 // zeroText returns the text of the zero value of kind, which the usage omits.
 func zeroText(kind string) string {
-	switch kind {
-	case kindBool:
+	if kind == kindBool {
 		return "false"
-	case kindInt:
-		return "0"
-	default:
-		return ""
 	}
+	return ""
 }
